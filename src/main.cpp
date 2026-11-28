@@ -23,6 +23,7 @@
 #include "look.h"
 #include "setup.h"
 #include "siteshots.h"
+#include "settingstest.h"
 #ifdef Q_OS_LINUX
 #include "wayland_hotkeys.h"
 #endif
@@ -233,6 +234,22 @@ static int selfTest(QApplication& app, const QString& dir, int secs, const QStri
             if (l->text() == QDir::toNativeSeparators(cfg.clipsDir)) l->setText(QDir::toNativeSeparators("C:/Users/You/Videos/Clipline"));
     g->grab().save(dir + "/gallery.png");
     say("gallery saved");
+    // Einstellungen im Nachhinein speichern (wie im Fenster): stürzte bis 1.9.3 bei jedem Mal ab
+    {
+        Config c2 = ctl.config();
+        c2.dark = !c2.dark;
+        c2.clipSeconds = 30;
+        c2.extraButtons << ClipButton{"F10", 10, 720, 30, 0, QString()};
+        ctl.applySettings(c2);
+        QApplication::processEvents();
+        c2.dark = !c2.dark;
+        c2.extraButtons.clear();
+        ctl.applySettings(c2);
+        for (int i = 0; i < 10; ++i) QApplication::processEvents(QEventLoop::AllEvents, 20);
+        say(QString("settings applied twice, gallery %1").arg(ctl.gallery() && ctl.gallery()->isVisible() ? "visible" : "GONE"));
+        g = ctl.gallery();
+        if (g) g->setAttribute(Qt::WA_DontShowOnScreen);
+    }
     // Weiches Scrollen: zwei Rastungen am Mausrad, Position über die Zeit mitschreiben
     if (auto* lv = g->findChild<QListView*>(); lv && qEnvironmentVariableIsSet("CLIPLINE_TESTSCROLL")) {
         QScrollBar* sb = lv->verticalScrollBar();
@@ -316,6 +333,10 @@ int main(int argc, char* argv[]) {
         f.close();
         return rc;
     }
+    // Einstellungen zufällig ändern und speichern, mit echter Aufnahme: --settingstest <ordner> [runden] [seed]
+    if (const int t = args.indexOf("--settingstest"); t >= 0 && t + 1 < args.size())
+        return settingsTest(args[t + 1], t + 2 < args.size() ? args[t + 2].toInt() : 30,
+                            t + 3 < args.size() ? args[t + 3].toUInt() : 1);
     // Bilder für die Website (unsichtbar): --siteshots <ordner>
     if (const int ss = args.indexOf("--siteshots"); ss >= 0 && ss + 1 < args.size()) return siteShots(args[ss + 1]);
     // Entwickler-Test: Mikrofon-Kette auf eine Datei anwenden (--micfile in.raw out.raw gate denoise)
