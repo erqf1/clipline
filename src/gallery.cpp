@@ -100,7 +100,7 @@ public:
         const bool sel = opt.state & QStyle::State_Selected, hov = opt.state & QStyle::State_MouseOver;
         p->setPen(QPen(sel ? pal.accent : hov ? pal.border.lighter(130) : pal.border, sel ? 2 : 1));
         p->setBrush(pal.panel);
-        p->drawRoundedRect(card, 12, 12);
+        p->drawRoundedRect(card, 10, 10);
 
         const QString path = idx.data(kPathRole).toString();
         const ThumbCache::Info& info = thumbs_->get(path);
@@ -111,7 +111,7 @@ public:
         p->drawPixmap(thumb.topLeft(), roundedThumb(path, info.pix, thumb.size(), dpr, pal.panel2));
         const bool opening = opening_->active() && opening_->path == path;
         QPainterPath clip;
-        clip.addRoundedRect(thumb, 11, 11);
+        clip.addRoundedRect(thumb, 9, 9);
         if (hov || opening) p->setClipPath(clip);  // nur für die Kachel unter der Maus
         if (hov && !opening) {  // Abspiel-Symbol beim Überfahren
             p->fillRect(thumb, QColor(0, 0, 0, 70));
@@ -154,7 +154,7 @@ public:
             const QRectF b(thumb.right() - 50, thumb.bottom() - 26, 42, 19);
             p->setPen(Qt::NoPen);
             p->setBrush(QColor(0, 0, 0, 170));
-            p->drawRoundedRect(b, 9, 9);
+            p->drawRoundedRect(b, 4, 4);
             p->setPen(Qt::white);
             p->drawText(b, Qt::AlignCenter, t);
         }
@@ -191,7 +191,7 @@ private:
         q.setRenderHint(QPainter::SmoothPixmapTransform);
         const QRectF r(QPointF(0, 0), size);
         QPainterPath clip;
-        clip.addRoundedRect(r, 11, 11);
+        clip.addRoundedRect(r, 9, 9);
         q.setClipPath(clip);
         q.fillRect(r, bg);
         if (!src.isNull()) {

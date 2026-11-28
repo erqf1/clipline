@@ -1,5 +1,5 @@
-Keine Update-Fragen mehr mitten im Spiel: Findet Clipline ein Update, kommt nur noch eine kurze Benachrichtigung (einmal pro Version) und ein Eintrag „Update installieren“ im Tray-Menü – gefragt wird erst, wenn du draufklickst. Die Benachrichtigung lässt sich in den Einstellungen abschalten.
+Ruhigere Oberfläche: Knöpfe im Stil Minimal sind keine Pillen mehr, Karten, Felder und Menüs haben einheitliche, kleinere Ecken, Minimal nutzt die Systemschrift.
 
-Einstellungen speichern stürzt jetzt wirklich nicht mehr ab: Es gab einen zweiten Absturz, wenn sich Auflösung, Bildrate, Qualität, Bildschirm oder Ton änderten. Linux (Wayland): Die Aufnahme verlässt sich nicht mehr auf die Zeitstempel des Desktops, das konnte zu Clips mit nur einem Bild alle paar Sekunden führen.
+Jetzt auch in dieser Version: Findet Clipline ein Update, kommt nur eine kurze Benachrichtigung (einmal pro Version) und ein Eintrag „Update installieren“ im Tray-Menü; die Benachrichtigung lässt sich in den Einstellungen abschalten. Dazu die Korrekturen aus 1.9.5 (kein Absturz beim Speichern der Einstellungen, Wayland ohne Zeitstempel des Desktops).
 
 Alles Neue: https://mert.win/clip/changelog.html
