@@ -190,7 +190,11 @@ int siteShots(const QString& outDir) {
             g->resize(1060, 700);
             pump(3500);  // Vorschaubilder holt ffmpeg im Hintergrund
             for (QLabel* l : g->findChildren<QLabel*>())
-                if (l->text() == QDir::toNativeSeparators(c.clipsDir)) l->setText(QDir::toNativeSeparators(kShownDir));
+                if (l->text() == QDir::toNativeSeparators(c.clipsDir)) {
+                    l->setText(QDir::toNativeSeparators(kShownDir));
+                    l->setMinimumWidth(l->sizeHint().width());  // Beispielpfad ganz zeigen, auch wenn der echte kürzer war
+                }
+            pump(150);
             save(g->grab().toImage(), pre + "clips");
         }
 
