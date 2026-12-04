@@ -1,0 +1,87 @@
+name: Website-Bilder (Windows 11)
+
+# Nimmt die Bilder für mert.win/clip unter Windows im Stil Windows 11 auf (Qt-Stil windows11, unsichtbar,
+# mit Beispiel-Clips) und legt sie als WebP unter website-updates/img-windows/ auf dem Branch ab (de, en/ = Englisch).
+# Baut und veröffentlicht nichts.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["systemlook"]
+    paths: ["src/siteshots.cpp", "src/look.cpp", ".github/workflows/siteshots-windows.yml"]
+
+permissions:
+  contents: write
+
+env:
+  QT_VERSION: '6.8.3'
+
+concurrency:
+  group: siteshots-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shots:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          cmake --build build
+      - name: Package
+        shell: pwsh
+        run: |
+          pip install imageio-ffmpeg pillow
+          $ff = python -c "import imageio_ffmpeg as i;print(i.get_ffmpeg_exe())"
+          New-Item -ItemType Directory -Path dist/Clipline | Out-Null
+          windeployqt --no-translations --no-system-d3d-compiler --no-opengl-sw --dir dist/Clipline build/Clipline.exe
+          Copy-Item build/Clipline.exe dist/Clipline/
+          Copy-Item $ff dist/Clipline/ffmpeg.exe
+      - name: Look-Test und Bilder (unsichtbar)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist/Clipline/Clipline.exe).Path
+          $t = Join-Path $env:RUNNER_TEMP 'looktest'
+          Start-Process -Wait -FilePath $exe -ArgumentList '--looktest', $t
+          Get-Content (Join-Path $t 'looktest.txt')
+          foreach ($lang in 'de', 'en') {
+            $env:CLIPLINE_LANG = $lang
+            $env:CLIPLINE_STYLES = 'windows11'
+            $d = Join-Path $env:RUNNER_TEMP "shots-$lang"
+            Start-Process -Wait -FilePath $exe -ArgumentList '--siteshots', $d
+            Get-Content (Join-Path $d 'siteshots.txt') -Tail 5
+          }
+      - name: Bilder committen
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/img/en"
+          python -c "
+          import os, sys
+          from PIL import Image
+          t = os.environ['RUNNER_TEMP']
+          for lang, out in (('de', ''), ('en', 'en')):
+              src = os.path.join(t, 'shots-' + lang)
+              for n in sorted(os.listdir(src)):
+                  if n.endswith('.png'):
+                      Image.open(os.path.join(src, n)).convert('RGB').save(os.path.join(t, 'img', out, n[:-4] + '.webp'), 'WEBP', quality=86, method=6)
+          "
+          cp "$RUNNER_TEMP/looktest/looktest.txt" "$RUNNER_TEMP/img/"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for i in 1 2 3; do
+            git fetch -q origin "$GITHUB_REF_NAME" && git reset -q --hard FETCH_HEAD
+            rm -rf website-updates/img-windows && mkdir -p website-updates/img-windows
+            cp -r "$RUNNER_TEMP"/img/* website-updates/img-windows/
+            git add -A website-updates/img-windows
+            git diff --cached --quiet || git commit -q -m "Website-Bilder (Windows 11) neu aufgenommen"
+            git push origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep 5
+          done
+          exit 1

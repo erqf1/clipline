@@ -2,6 +2,8 @@
 
 #include <QApplication>
 #include <QColorDialog>
+#include <QComboBox>
+#include <algorithm>
 #include <QContextMenuEvent>
 #include <QPointer>
 #include <memory>
@@ -92,9 +94,12 @@ static const int kLengths[] = {10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 4
 static constexpr int kLengthCount = int(sizeof(kLengths) / sizeof(kLengths[0]));
 
 void applyLook(const Config& c) {
+    setSkin(skinFor(c.look));
     setMinimalLook(c.minimal);
     setAcrylLook(c.acryl);
-    qApp->setStyleSheet(styleSheet(makePalette(c.accent, c.dark)));
+    const Palette p = makePalette(c.accent, c.dark);
+    applyAppStyle(p);
+    qApp->setStyleSheet(styleSheet(p));
 }
 
 static QLabel* label(const QString& text, const char* obj = nullptr) {
@@ -939,12 +944,17 @@ QWidget* ConfigPages::lookPage() {
     QWidget* mode = segmented({L("Dark"), L("Light")}, cfg_.dark ? 0 : 1, &mg);
     connect(mg, &QButtonGroup::idClicked, this, [this](int id) { cfg_.dark = id == 0; emit lookChanged(); emit changed(); });
     form->addRow(L("Mode"), mode);
-    // Stil: Standard (bisheriges Aussehen), Minimal (ruhiger, ohne Rahmen) oder Acryl (Rauch und mattes Glas)
-    QButtonGroup* sg = nullptr;
-    QWidget* style = segmented({L("Standard"), L("Minimal"), L("Acrylic")}, cfg_.acryl ? 2 : cfg_.minimal ? 1 : 0, &sg);
-    connect(sg, &QButtonGroup::idClicked, this, [this](int id) {
-        cfg_.minimal = id == 1;
-        cfg_.acryl = id == 2;
+    // Stil: wie das System (Windows 11 / GNOME) oder das bisherige Aussehen - Klassisch, Minimal oder Acryl.
+    // Wechsel sofort; der Fensterrahmen kommt immer vom System, ein Neustart ist nicht nötig.
+    auto* style = new QComboBox;
+    style->setObjectName("lookStyle");
+    style->addItems({L("Automatic (fits the system)"), "Windows 11", "GNOME", L("Classic (old design)"), L("Minimal"), L("Acrylic")});
+    style->setCurrentIndex(cfg_.look == "fluent" ? 1 : cfg_.look == "adwaita" ? 2 : cfg_.look == "classic" ? (cfg_.acryl ? 5 : cfg_.minimal ? 4 : 3) : 0);
+    connect(style, &QComboBox::currentIndexChanged, this, [this](int id) {
+        const char* looks[] = {"auto", "fluent", "adwaita", "classic", "classic", "classic"};
+        cfg_.look = looks[std::clamp(id, 0, 5)];
+        cfg_.minimal = id == 4;
+        cfg_.acryl = id == 5;
         emit lookChanged();
         emit changed();
     });

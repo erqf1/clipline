@@ -35,6 +35,9 @@ Config Config::load() {
     c.dark = s.value("dark", c.dark).toBool();
     c.minimal = s.value("minimal", c.minimal).toBool();
     c.acryl = s.value("acryl", c.acryl).toBool();
+    // 1.10: wer das alte Standard-Aussehen hatte, bekommt einmalig "Automatisch"; Minimal und Acryl bleiben
+    c.look = s.contains("look") ? s.value("look").toString() : (c.minimal || c.acryl ? "classic" : "auto");
+    if (c.look != "auto" && c.look != "fluent" && c.look != "adwaita" && c.look != "classic") c.look = "auto";
     c.autostart = s.value("autostart", c.autostart).toBool();
     c.updateNotify = s.value("updateNotify", c.updateNotify).toBool();
     c.sound = s.value("sound", c.sound).toBool();
@@ -130,6 +133,7 @@ void Config::save() const {
     s.setValue("dark", dark);
     s.setValue("minimal", minimal);
     s.setValue("acryl", acryl);
+    s.setValue("look", look);
     s.setValue("autostart", autostart);
     s.setValue("updateNotify", updateNotify);
     s.setValue("sound", sound);
