@@ -18,11 +18,15 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSettings>
+#include <QStyle>
+#include <QStyleFactory>
 #include <QTabWidget>
 #include "config.h"
 #include "controller.h"
 #include "gallery.h"
 #include "i18n.h"
+#include "look.h"
 #include "platform.h"
 #include "setup.h"
 
@@ -253,4 +257,108 @@ int siteShots(const QString& outDir) {
     shoot(styles[1], true, "#06b6d4", "accent-cyan-minimal-dark-", false);
     say(QString("done: %1 images").arg(count));
     return count > 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- Stil wie das System (Selbsttest, unsichtbar)
+int lookTest(const QString& outDir) {
+    QDir().mkpath(outDir);
+    QFile log(QDir(outDir).filePath("looktest.txt"));
+    log.open(QIODevice::WriteOnly | QIODevice::Text);
+    int fails = 0;
+    auto check = [&](const QString& name, bool ok) {
+        if (!ok) ++fails;
+        log.write(QString("%1 %2\n").arg(ok ? "PASS" : "FAIL", name).toUtf8());
+        log.flush();
+    };
+    const QString orig = originalStyleName();
+    const QString sheet0 = qApp->styleSheet();
+    // Umstellung: wer das alte Standard-Aussehen hatte, bekommt einmalig "Automatisch"; Minimal/Acryl bleiben
+    {
+        QSettings s("WSoftware", "Clipline");
+        s.clear();
+        s.setValue("minimal", false);
+        s.setValue("acryl", false);
+        s.sync();
+        check("Umstellung: altes Standard-Aussehen wird Automatisch", Config::load().look == "auto");
+        s.setValue("minimal", true);
+        s.sync();
+        check("Umstellung: Minimal bleibt (Klassisch)", Config::load().look == "classic" && Config::load().minimal);
+        s.setValue("look", "adwaita");
+        s.sync();
+        check("Gespeicherter Stil wird gelesen", Config::load().look == "adwaita");
+        s.clear();
+    }
+#if defined(Q_OS_WIN)
+    const Skin want = Skin::Fluent;
+#elif defined(Q_OS_LINUX)
+    const Skin want = Skin::Adwaita;
+#else
+    const Skin want = Skin::Classic;
+#endif
+    check("Automatisch: Windows 11 unter Windows, GNOME unter Linux", skinFor("auto") == want);
+
+    Config c;
+    c.firstRunDone = true;
+    c.clipsDir = QDir(outDir).filePath("clips");
+    QDir().mkpath(c.clipsDir);
+    c.dark = true;
+    c.accent = "#ff4d6d";
+    // Altes Aussehen als Vergleich (so wie bis 1.9.6)
+    c.look = "classic";
+    applyLook(c);
+    const QString classicSheet = qApp->styleSheet();
+    log.write(QString("info: Qt %1, Stil anfangs %2, jetzt %3, Stile %4\n").arg(qVersion(), orig, qApp->style()->name(), QStyleFactory::keys().join(",")).toUtf8());
+    check("Klassisch: Qt-Stil und Stylesheet wie bisher", qApp->style()->name() == orig && classicSheet.contains("'Segoe UI','SF Pro Text'") && !classicSheet.contains("Segoe UI Variable"));
+
+    c.look = "fluent";
+    c.dark = false;
+    applyLook(c);
+    const QString fs = qApp->style()->name().toLower();
+#if defined(Q_OS_WIN)
+    check("Windows 11: Qt-Stil windows11 (bzw. windowsvista vor Qt 6.7)", fs == "windows11" || fs == "windowsvista");
+#else
+    check("Windows 11 außerhalb von Windows: Fusion", fs == "fusion");
+#endif
+    check("Windows 11: Segoe UI Variable, Radius 4/8", qApp->styleSheet().contains("Segoe UI Variable") && qApp->styleSheet().contains("border-radius: 4px") && qApp->styleSheet().contains("QFrame#card { background: #fbfbfb; border: 1px solid #e5e5e5; border-radius: 8px; }"));
+    check("Windows 11: Akzent im Hellen lesbar abgedunkelt", makePalette(c.accent, false).accent != QColor("#ff4d6d"));
+    {
+        SettingsDialog dlg(c);
+        dlg.resize(780, 760);
+        prepare(&dlg);
+        auto* tabs = dlg.findChild<QTabWidget*>();
+        tabs->setCurrentIndex(3);
+        pump(150);
+        dlg.grab().save(QDir(outDir).filePath("look-windows11-hell.png"));
+    }
+    c.look = "adwaita";
+    c.dark = true;
+    applyLook(c);
+    check("GNOME: Fusion mit Adwaita-Farben", qApp->style()->name().toLower() == "fusion" && qApp->palette().color(QPalette::Window) == QColor("#222226"));
+    check("GNOME: Karten Radius 12, Knöpfe flach Radius 6", qApp->styleSheet().contains("border-radius: 12px") && qApp->styleSheet().contains("QPushButton { background: #3a3a3e; border: none; border-radius: 6px;"));
+    {
+        Controller ctl(c);
+        ctl.showGallery();
+        GalleryWindow* g = ctl.gallery();
+        g->setAttribute(Qt::WA_DontShowOnScreen);
+        g->resize(1060, 700);
+        pump(400);
+        g->grab().save(QDir(outDir).filePath("look-gnome.png"));
+    }
+    // Zurück zum alten Design über die Einstellung "Stil"
+    {
+        SettingsDialog dlg(c);
+        prepare(&dlg);
+        auto* box = dlg.findChild<QComboBox*>("lookStyle");
+        check("Einstellung Stil mit 6 Möglichkeiten, Klassisch dabei", box && box->count() == 6 && box->itemText(3) == L("Classic (old design)"));
+        if (box) {
+            box->setCurrentIndex(3);
+            pump(150);
+            const Config back = dlg.config();
+            check("Zurück zum alten Design: Stil Klassisch sofort", back.look == "classic" && !back.minimal && !back.acryl && qApp->style()->name() == orig && qApp->styleSheet() == classicSheet);
+            dlg.grab().save(QDir(outDir).filePath("look-klassisch.png"));
+        }
+    }
+    Q_UNUSED(sheet0);
+    log.write(QString("RESULT: %1 failed\n").arg(fails).toUtf8());
+    return fails ? 1 : 0;
 }

@@ -31,6 +31,7 @@ struct Config {
     QString hotkey = "F9";
     QString muteHotkey = "Ctrl+Alt+M";  // Mikrofon stumm/an, leer = keiner
     QString accent = "#ff4d6d";
+    QString look = "auto";    // Stil: auto (passend zum System), fluent (Windows 11), adwaita (GNOME), classic (bisheriges Aussehen)
     bool minimal = false;     // Stil Minimal statt Standard
     bool acryl = false;       // Stil Acryl (hat Vorrang vor Minimal)
     bool dark = true;
