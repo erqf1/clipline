@@ -67,6 +67,12 @@ jobs:
           QT_QPA_PLATFORM=offscreen build/clipline --selftest st 0 2>/dev/null
           cat st/selftest.txt
           grep -q "settings applied twice, gallery visible" st/selftest.txt
+      - name: Look test (Windows 11 / GNOME / back to classic)
+        run: |
+          mkdir -m 700 -p "$RUNNER_TEMP/lt-run"
+          HOME="$RUNNER_TEMP/lt-home" XDG_RUNTIME_DIR="$RUNNER_TEMP/lt-run" QT_QPA_PLATFORM=offscreen build/clipline --looktest lt 2>/dev/null || true
+          cat lt/looktest.txt
+          grep -q "RESULT: 0 failed" lt/looktest.txt
       - name: Images
         run: |
           sh tools/siteshots.sh build/clipline siteshots 2>&1 | grep -v 'plugin does not support'

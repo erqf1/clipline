@@ -99,16 +99,26 @@ static QString skinExtras(QString s, const Palette& p) {
 
 static QString g_origStyle;
 static QPalette g_origPalette;
+static QString g_curStyle;
 static bool g_styled = false;  // wurde Qt-Stil oder Palette schon geändert?
+static void captureOriginal() {
+    if (!g_origStyle.isEmpty()) return;
+    g_origStyle = qApp->style()->name();
+    if (g_origStyle.isEmpty()) g_origStyle = qApp->style()->objectName();
+    if (g_origStyle.isEmpty()) g_origStyle = "fusion";
+    g_origPalette = qApp->palette();
+    g_curStyle = g_origStyle;
+}
 QString originalStyleName() {
-    if (g_origStyle.isEmpty()) g_origStyle = qApp->style()->name();
+    captureOriginal();
     return g_origStyle;
 }
+QString currentStyleName() {
+    captureOriginal();
+    return g_curStyle;
+}
 void applyAppStyle(const Palette& p) {
-    if (g_origStyle.isEmpty()) {
-        g_origStyle = qApp->style()->name();
-        g_origPalette = qApp->palette();
-    }
+    captureOriginal();
     QString want = g_origStyle;
     if (g_skin == Skin::Fluent) {
         const QStringList keys = QStyleFactory::keys();
@@ -117,7 +127,12 @@ void applyAppStyle(const Palette& p) {
         want = "Fusion";
     }
     if (g_skin == Skin::Classic && !g_styled) return;  // nie umgestellt: alles bleibt exakt wie bisher
-    if (qApp->style()->name().compare(want, Qt::CaseInsensitive) != 0) qApp->setStyle(QStyleFactory::create(want));
+    if (g_curStyle.compare(want, Qt::CaseInsensitive) != 0) {
+        if (QStyle* st = QStyleFactory::create(want)) {
+            qApp->setStyle(st);
+            g_curStyle = want.toLower();
+        }
+    }
     if (g_skin == Skin::Classic) {
         qApp->setPalette(g_origPalette);
     } else {

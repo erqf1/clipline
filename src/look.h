@@ -27,6 +27,8 @@ Skin skin();
 // Classic stellt den ursprünglichen Qt-Stil und die ursprüngliche Palette wieder her.
 void applyAppStyle(const Palette& p);
 QString originalStyleName();
+// Name des gerade gesetzten Qt-Stils (style()->name() ist leer, solange ein Stylesheet aktiv ist)
+QString currentStyleName();
 
 // Logos + Symbole (mit QPainter gezeichnet)
 QPixmap cliplineLogo(int size, bool recording = false, bool paused = false);
