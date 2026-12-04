@@ -1,0 +1,14 @@
+PASS Umstellung: altes Standard-Aussehen wird Automatisch
+PASS Umstellung: Minimal bleibt (Klassisch)
+PASS Gespeicherter Stil wird gelesen
+PASS Automatisch: Windows 11 unter Windows, GNOME unter Linux
+info: Qt 6.8.3, Stil anfangs windows11, jetzt windows11, Stile windows11,windowsvista,Windows,Fusion
+PASS Klassisch: Qt-Stil und Stylesheet wie bisher
+PASS Windows 11: Qt-Stil windows11 (bzw. windowsvista vor Qt 6.7)
+PASS Windows 11: Segoe UI Variable, Radius 4/8
+PASS Windows 11: Akzent im Hellen lesbar abgedunkelt
+PASS GNOME: Fusion mit Adwaita-Farben
+PASS GNOME: Karten Radius 12, Knöpfe flach Radius 6
+PASS Einstellung Stil mit 6 Möglichkeiten, Klassisch dabei
+PASS Zurück zum alten Design: Stil Klassisch sofort
+RESULT: 0 failed
