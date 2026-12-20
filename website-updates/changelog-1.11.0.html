@@ -1,0 +1,13 @@
+<!-- Clipline 1.11.0 – für mert.win/clip/changelog.html, oben über 1.10.1 einfügen -->
+<article class="release" id="v1.11.0">
+  <h2>1.11.0 <time datetime="2026-12-20">20.12.2026</time></h2>
+  <ul>
+    <li><strong>Linux: Clippen geht wieder mit ffmpeg 9.</strong> Auf Systemen mit dem neuesten ffmpeg (z. B. Arch, Fedora) brach die Aufnahme sofort ab, Clips fehlten oder hatten keinen Ton. Lehnt ein künftiges ffmpeg eine Einstellung ab, nimmt Clipline jetzt ohne sie weiter auf.</li>
+    <li><strong>KDE Plasma (Wayland): F9 lässt sich wieder setzen.</strong> Bei offenen Einstellungen gibt Clipline seine Tasten frei, und nach einem Tastenwechsel hält kein alter Eintrag die neue Taste mehr fest.</li>
+    <li><strong>75, 90 und 100 fps</strong> und die echte Rate des Bildschirms sind wählbar.</li>
+    <li><strong>Grafikkarte wird vorher getestet.</strong> Clipline nimmt nur einen Encoder, der eine kurze Probe-Aufnahme wirklich schafft, und fällt sonst auf den nächsten zurück. Neu dabei: Media Foundation unter Windows (läuft auch auf älterer Intel- und AMD-Grafik) und VA-API unter Linux. Zuletzt nimmt der Prozessor auf.</li>
+    <li><strong>Neue Leistungsstufe „Sparsam“</strong> für schwache PCs und Laptops mit integrierter Grafik: höchstens 720p mit 30 fps und wenig Bitrate. Clipline misst beim ersten Start, was der PC schafft, und schlägt Sparsam vor, wenn es nötig ist. Unter Einstellungen, Clip-Tasten lässt sich außerdem der Encoder wählen: Automatisch, Grafikkarte oder Prozessor.</li>
+    <li><strong>Klare Meldung, wenn die Aufnahme nicht hinterherkommt.</strong> Statt still ruckelnder Clips zeigt Clipline, wie viele Bilder pro Sekunde wirklich ankommen, und sagt, was hilft.</li>
+  </ul>
+  <p>Die Linux-Fixes stammen aus dem Fork <a href="https://github.com/DerGamer1313/linclip">Linclip</a> von DerGamer1313, danke.</p>
+</article>

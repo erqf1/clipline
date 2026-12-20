@@ -1,0 +1,17 @@
+Clipline
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Clipline 1.11 contains Linux fixes from the fork Linclip by DerGamer1313
+(https://github.com/DerGamer1313/linclip), Apache License 2.0, based on Clipline 1.10.1:
+  - Recording with ffmpeg 9 (no -thread_queue_size before inputs) and adapting itself when a
+    newer ffmpeg rejects an optional option or sound filter (src/recorder.cpp, src/recorder.h).
+  - Frame rates 75, 90, 100 fps and the monitor's own refresh rate (src/setup.cpp).
+  - KDE/Wayland: clip keys released while the settings are open, old shortcut entries removed
+    before new ones are bound (src/wayland_hotkeys.cpp).
+  - Headless self-test after system updates (tools/selftest.sh).
+Thanks to DerGamer1313.
+
+Third-party components:
+  - RNNoise, BSD 3-Clause License, third_party/rnnoise (built into the program).
+  - Quality preview photos from Wikimedia Commons, public domain / CC0 (see README.md).
+  - Windows and macOS packages bundle FFmpeg (GPL) and Qt (LGPLv3), which keep their own licenses.

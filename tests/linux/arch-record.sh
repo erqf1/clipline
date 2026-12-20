@@ -23,7 +23,13 @@ sleep 3
 # Ohne Soundkarte: eine Null-Senke als Standardausgabe, ihr Monitor ist der "Systemton"
 pactl load-module module-null-sink sink_name=clipline_test > /dev/null && pactl set-default-sink clipline_test
 pactl info | grep -E "Server Name|Default Sink" || echo "WARN no PulseAudio server - checking without sound"
+# Wie auf einem echten PC läuft Ton (Stille) durch die Senke, sonst liefert ihr Monitor nur stoßweise Daten
+paplay --raw --rate=48000 --channels=2 --format=s16le /dev/zero > /dev/null 2>&1 &
+sleep 1
 bash "$DIR/../../tools/selftest.sh" "$BIN"
 rc=$?
+# Zum Vergleich ohne Tonserver (nur Bild) - zeigt, ob eine niedrige Bildrate am Ton liegt
+echo "== without sound server (for comparison)"
+XDG_RUNTIME_DIR="$OUT/none" bash "$DIR/../../tools/selftest.sh" "$BIN" | grep -E "aktuell|Encoder|record:" || true
 [ $rc -ne 0 ] && tail -n 20 "$OUT/pipewire-pulse.log"
 exit $rc

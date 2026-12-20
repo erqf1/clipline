@@ -90,6 +90,8 @@ run_case() {  # <name> <PATH-Zusatz oder leer> <muss-sich-anpassen 0/1>
             fail "$name: keine Anpassung im Log"
     fi
     echo "     Encoder: $(grep -m1 '^encoder:' "$dir/out/selftest.txt" | cut -d' ' -f2), ffmpeg: $("$REAL_FFMPEG" -version | head -1 | cut -d' ' -f3)"
+    grep -E "record: (start|[0-9.]+ fps)|rejects|no input option" "$log" 2>/dev/null | tail -n 4 | cut -c25- | sed 's/^/     /'
+    return 0
 }
 
 run_case aktuell "" 0

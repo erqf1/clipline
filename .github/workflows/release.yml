@@ -44,7 +44,7 @@ jobs:
           windeployqt --no-translations --no-system-d3d-compiler --no-opengl-sw --dir dist/Clipline build/Clipline.exe
           Copy-Item build/Clipline.exe dist/Clipline/
           Copy-Item $ff dist/Clipline/ffmpeg.exe
-          Copy-Item LICENSE, README.md dist/Clipline/
+          Copy-Item LICENSE, NOTICE, README.md dist/Clipline/
           Compress-Archive -Path dist/Clipline -DestinationPath Clipline-windows-x64.zip
       - name: Selftest (record a clip, save settings afterwards)
         shell: pwsh
@@ -159,7 +159,7 @@ jobs:
           D=clipline-linux-x86_64
           mkdir "$D"
           cp build/clipline "$D/clipline"
-          cp assets/icon.png assets/win.mert.Clipline.desktop packaging/linux/install.sh LICENSE README.md "$D/"
+          cp assets/icon.png assets/win.mert.Clipline.desktop packaging/linux/install.sh LICENSE NOTICE README.md "$D/"
           tar czf clipline-linux-x86_64.tar.gz "$D"
       - uses: actions/upload-artifact@v4
         with:
