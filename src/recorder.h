@@ -63,6 +63,7 @@ private:
     void copyClip(QTemporaryFile* tmp, const QString& out, int secs, bool wantAudio);
     bool captureChanged(const Config& a, const Config& b) const;
     bool fallBack(const QString& err);
+    bool adaptToFfmpeg(const QString& err);  // neues ffmpeg lehnt eine Option/einen Filter ab -> ohne weiter
     void checkFrameRate(qint64 now);  // echte Bildrate messen, ins Protokoll, bei viel zu wenig einmal warnen  // Aufnahme startet nicht: einfachere Aufnahmeart / Software-Encoder probieren
     MicTuning tuning() const;
     bool startWayland();  // false = Portal-Dialog läuft noch / nicht möglich

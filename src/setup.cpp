@@ -511,7 +511,12 @@ QWidget* ConfigPages::buttonCard(int i) {
         res->setCurrentIndex(std::max(0, res->findData(cur.height)));
         const double hz = findMonitor(cur.monitor).refresh;
         fps->clear();
-        for (int f : {30, 60, 120, 144, 165, 240})
+        // Gängige Raten plus die echte Rate des Bildschirms (99,95 Hz -> 100 fps), nie mehr als der Bildschirm zeigt.
+        // (Aus dem Fork Linclip von DerGamer1313)
+        QList<int> rates = {30, 60, 75, 90, 100, 120, 144, 165, 240};
+        if (const int own = qRound(hz); own > 60 && !rates.contains(own)) rates << own;
+        std::sort(rates.begin(), rates.end());
+        for (int f : rates)
             if (f <= std::max(60.0, hz + 1)) fps->addItem(QString("%1 fps").arg(f), f);
         int j = fps->findData(cur.fps);
         if (j < 0) j = std::max(0, fps->findData(60));

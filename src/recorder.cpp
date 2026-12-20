@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QTemporaryFile>
 #include "i18n.h"
@@ -46,6 +47,107 @@ static double ptsGap(qint64 a, qint64 b) {
     if (d < 0) d += wrap;
     if (d >= wrap / 2) d -= wrap;
     return d / 90000.0;
+}
+
+// "-thread_queue_size <n>" vor einem Eingang. Ab ffmpeg 9 gibt es die Option nur noch für Ausgaben, vor einem
+// Eingang bricht ffmpeg sofort ab (exit 234, "cannot be applied to input url"). Einmal pro ffmpeg-Datei prüfen und
+// die Option dann weglassen. (Aus dem Fork Linclip von DerGamer1313)
+static QStringList inputQueue(int packets) {
+    static QString checkedFor;
+    static bool supported = true;
+    const QString ff = ffmpegPath();
+    if (checkedFor != ff) {
+        QProcess p;
+        p.start(ff, {"-hide_banner", "-v", "error", "-thread_queue_size", "8", "-f", "lavfi", "-i",
+                     "color=c=black:s=16x16:r=1:d=1", "-f", "null", "-"});
+        supported = !(p.waitForFinished(10000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() != 0);
+        checkedFor = ff;
+        if (!supported) appLog("record: this ffmpeg has no input option -thread_queue_size (ffmpeg 9 or newer)");
+    }
+    if (!supported) return {};
+    return {"-thread_queue_size", QString::number(packets)};
+}
+
+// Optionen, ohne die die Aufnahme noch funktioniert (Puffer, Feintuning, Mauszeiger, Uhr). Lehnt ein künftiges
+// ffmpeg eine davon ab ("Unrecognized option", "cannot be applied to ...", ungültiger Wert), lässt Clipline sie weg,
+// statt gar nicht aufzunehmen. Alle nehmen genau einen Wert. Unverzichtbares (Format, Größe, Zeitversatz,
+// Keyframes, SPS/PPS) steht bewusst nicht auf der Liste. (Aus dem Fork Linclip von DerGamer1313)
+static const QStringList kOptionalOptions = {
+    "thread_queue_size", "wallclock", "use_wallclock_as_timestamps", "draw_mouse", "capture_cursor", "muxdelay",
+    "max_muxing_queue_size", "probesize", "tune", "preset", "rc", "maxrate", "bufsize", "realtime", "usage", "quality",
+    "scenario", "rate_control", "bf"};
+static QSet<QString> droppedOptions;  // in dieser Sitzung abgelehnt (nach einem ffmpeg-Update neu gelernt)
+
+// Ton-Filter, ohne die es auch geht (Ton-Sync, Rauschunterdrückung, Sperre). Lautstärke und Mischen sind Pflicht.
+static const QStringList kOptionalFilters = {"aresample", "afftdn", "agate"};
+static QSet<QString> droppedFilterOptions;  // "aresample:min_hard_comp"
+static QSet<QString> missingFilters;        // "afftdn"
+
+// "name=a=1:b=2" ohne abgelehnte Optionen; leer, wenn ffmpeg den Filter nicht hat
+static QString optionalFilter(const QString& spec) {
+    const QString name = spec.section('=', 0, 0);
+    if (missingFilters.contains(name)) return {};
+    if (!spec.contains('=')) return spec;
+    QStringList kept;
+    for (const QString& kv : spec.section('=', 1).split(':'))
+        if (!droppedFilterOptions.contains(name + ":" + kv.section('=', 0, 0))) kept << kv;
+    return kept.isEmpty() ? name : name + "=" + kept.join(':');
+}
+
+static QStringList withoutDropped(const QStringList& args) {
+    if (droppedOptions.isEmpty()) return args;
+    QStringList out;
+    for (int i = 0; i < args.size(); ++i) {
+        if (args[i].startsWith('-') && droppedOptions.contains(args[i].mid(1).section(':', 0, 0)) && i + 1 < args.size()) {
+            ++i;  // Option samt Wert überspringen
+            continue;
+        }
+        out << args[i];
+    }
+    return out;
+}
+
+// ffmpeg ist sofort mit einer abgelehnten Option/einem abgelehnten Filter ausgestiegen: merken und ohne sie neu
+// starten. true = es gibt etwas wegzulassen. (Aus dem Fork Linclip von DerGamer1313)
+bool Recorder::adaptToFfmpeg(const QString& err) {
+    static const QRegularExpression optRe(
+        R"(Option (\S+) \([^)]*\) cannot be applied|Unrecognized option '-?([^']+)'|Error setting option (\S+) to value|Failed to set value '[^']*' for option '([^']+)')");
+    const auto m = optRe.match(err);
+    if (m.hasMatch()) {
+        QString opt;
+        for (int g = 1; g <= 4 && opt.isEmpty(); ++g) opt = m.captured(g);
+        opt = opt.section(':', 0, 0);  // "preset:v" -> "preset"
+        if (kOptionalOptions.contains(opt) && !droppedOptions.contains(opt)) {
+            droppedOptions.insert(opt);
+            appLog(QString("record: this ffmpeg rejects -%1, recording without it").arg(opt));
+            return true;
+        }
+        return false;
+    }
+    // Filter-Option abgelehnt: nur diese Option weglassen; beim zweiten Mal (oder unbekanntem Filter) den ganzen Filter
+    static const QRegularExpression fOptRe(R"(Error applying option '([^']+)' to filter '([^']+)')");
+    static const QRegularExpression fMissRe(R"(No such filter: '([^']+)')");
+    if (const auto f = fOptRe.match(err); f.hasMatch() && kOptionalFilters.contains(f.captured(2))) {
+        const QString key = f.captured(2) + ":" + f.captured(1);
+        if (!droppedFilterOptions.contains(key)) {
+            droppedFilterOptions.insert(key);
+            appLog(QString("record: this ffmpeg rejects %1 option %2, recording without it").arg(f.captured(2), f.captured(1)));
+            return true;
+        }
+        if (!missingFilters.contains(f.captured(2))) {
+            missingFilters.insert(f.captured(2));
+            appLog(QString("record: this ffmpeg rejects filter %1, recording without it").arg(f.captured(2)));
+            return true;
+        }
+        return false;
+    }
+    if (const auto f = fMissRe.match(err); f.hasMatch() && kOptionalFilters.contains(f.captured(1)) &&
+                                           !missingFilters.contains(f.captured(1))) {
+        missingFilters.insert(f.captured(1));
+        appLog(QString("record: this ffmpeg rejects filter %1 (not available), recording without it").arg(f.captured(1)));
+        return true;
+    }
+    return false;
 }
 
 Recorder::Recorder(QObject* parent) : QObject(parent) {
@@ -267,7 +369,7 @@ QStringList Recorder::buildArgs(bool withAudio) {
     if (withAudio && (cfg_.systemAudio || !cfg_.mic.isEmpty())) {
         sysAudio_ = std::make_unique<SystemAudioPipe>();
         if (sysAudio_->prepare(cfg_.systemAudio, cfg_.mic, tuning())) {
-            a << "-thread_queue_size" << "1024" << "-f" << SystemAudioPipe::ffmpegFormat() << "-ar"
+            a << inputQueue(1024) << "-f" << SystemAudioPipe::ffmpegFormat() << "-ar"
               << QString::number(SystemAudioPipe::rate()) << "-ac" << QString::number(SystemAudioPipe::channels()) << "-i"
               << sysAudio_->pipePath();
             ++audioInputs;
@@ -301,7 +403,7 @@ QStringList Recorder::buildArgs(bool withAudio) {
         inputScaled = true;
         // Bilder kommen unregelmäßig (nur bei Änderungen, dazu Wiederholungen): feste Bildrate nach der Wanduhr
         vpre = QString("fps=%1,").arg(fps);
-        a << "-thread_queue_size" << "16" << "-f" << "rawvideo" << "-pix_fmt" << "nv12" << "-video_size"
+        a << inputQueue(16) << "-f" << "rawvideo" << "-pix_fmt" << "nv12" << "-video_size"
           << QString("%1x%2").arg(out.width()).arg(out.height()) << "-framerate" << fps
           << "-use_wallclock_as_timestamps" << "1" << "-itsoffset" << "-" + clock << "-i" << "pipe:0";
     } else {
@@ -312,19 +414,20 @@ QStringList Recorder::buildArgs(bool withAudio) {
     }
     // PulseAudio/PipeWire: Zeitstempel = Systemuhr minus Verzögerung des Tons
     if (withAudio && cfg_.systemAudio) {
-        a << "-thread_queue_size" << "1024" << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + clock
+        a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + clock
           << "-i" << "@DEFAULT_MONITOR@";
         ++audioInputs;
     }
     if (withAudio && !cfg_.mic.isEmpty()) {
-        a << "-thread_queue_size" << "1024" << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + clock
+        a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + clock
           << "-i" << cfg_.mic;
         micInput = ++audioInputs;
     }
     // Ton lückenlos an seinen Zeitstempeln halten: Aussetzer (Ton-Server übergelaufen, Standby) mit Stille füllen,
     // Überlappungen kürzen - sonst verschiebt sich der Ton gegen das Bild. Beide Tonquellen beginnen beim selben
     // Nullpunkt, damit amix sie richtig übereinanderlegt.
-    audioSync = "aresample=async=1:min_hard_comp=0.1:first_pts=0,";
+    audioSync = optionalFilter("aresample=async=1:min_hard_comp=0.1:first_pts=0");
+    if (!audioSync.isEmpty()) audioSync += ",";
 #endif
 
     // Video: skalieren + Pixelformat für den Encoder
@@ -335,10 +438,11 @@ QStringList Recorder::buildArgs(bool withAudio) {
     // macOS/Linux: Mikrofon (Rauschunterdrückung, Sperre, Lautstärke, stumm) und Systemton-Lautstärke als
     // ffmpeg-Filter. Unter Windows erledigt das alles der eigene Ton-Mischer (sysAudio_), dort nichts doppelt.
     QStringList micF;
-    if (cfg_.micDenoise) micF << "afftdn=nf=-25:tn=1";
+    if (cfg_.micDenoise) micF << optionalFilter("afftdn=nf=-25:tn=1");
     if (cfg_.micGate > -80)
-        micF << QString("agate=threshold=%1:ratio=20:attack=5:release=120:range=0.001")
-                    .arg(std::pow(10.0, cfg_.micGate / 20.0), 0, 'f', 6);
+        micF << optionalFilter(QString("agate=threshold=%1:ratio=20:attack=5:release=120:range=0.001")
+                                   .arg(std::pow(10.0, cfg_.micGate / 20.0), 0, 'f', 6));
+    micF.removeAll(QString());
     micF << QString("volume=%1").arg(micMuted_ ? 0.0 : cfg_.micVolume / 100.0, 0, 'f', 2);
     const QString sysF = QString("volume=%1").arg(cfg_.systemVolume / 100.0, 0, 'f', 2);
     auto src = [&](int input) {
@@ -398,7 +502,7 @@ void Recorder::launch() {
     gapSecs_ = 0;
 
     const bool withAudio = audioOk_ && (cfg_.systemAudio || !cfg_.mic.isEmpty());
-    const QStringList args = buildArgs(withAudio);
+    const QStringList args = withoutDropped(buildArgs(withAudio));
     proc_ = new QProcess(this);
     proc_->setProcessChannelMode(QProcess::SeparateChannels);
     connect(proc_, &QProcess::readyReadStandardOutput, this, &Recorder::onOutput);
@@ -577,6 +681,13 @@ void Recorder::onFinished() {
     gotData_ = false;
     emit stateChanged();
     if (!wanted_) return;
+    // Neues ffmpeg lehnt eine Option oder einen Filter ab: sofort ohne sie neu starten (zählt nicht als Fehlschlag,
+    // sonst würde unten fälschlich der Ton abgeschaltet oder auf den Software-Encoder gewechselt)
+    if (quick && adaptToFfmpeg(err)) {
+        fails_ = 0;
+        retry_.start(200);
+        return;
+    }
     fails_ = quick ? fails_ + 1 : 1;
 #if defined(Q_OS_LINUX)
     // Freigabe widerrufen / PipeWire-Strom weg: beim nächsten Versuch eine neue Sitzung holen
@@ -745,7 +856,7 @@ void Recorder::runFfmpeg(const QStringList& args, std::function<void(bool, const
         if (e == QProcess::FailedToStart) finish(false);
     });
     QTimer::singleShot(180000, p, [p] { p->kill(); });
-    p->start(ffmpegPath(), args);
+    p->start(ffmpegPath(), withoutDropped(args));
 }
 
 // Was einem gespeicherten Clip fehlt, leer = vollständig. framecrc listet jedes Videopaket mit Zeitstempel:

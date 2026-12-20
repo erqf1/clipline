@@ -488,7 +488,19 @@ void WaylandHotkeys::portalRebind() {
         rebind_.start();
         return;
     }
-    if (keys_.isEmpty()) return;
+    if (keys_.isEmpty()) {
+        // Alle Tasten abgemeldet (Einstellungen offen): Sitzung schließen. Sonst hält KDE die Tasten weiter fest,
+        // schickt sie an Clipline, wo niemand zuhört ("0 action(s)") - und das Tastenfeld bekommt sie nie.
+        // (Aus dem Fork Linclip von DerGamer1313)
+        if (!session_.isEmpty()) {
+            portalBus().call(QDBusMessage::createMethodCall(kService, session_, "org.freedesktop.portal.Session", "Close"),
+                             QDBus::NoBlock);
+            session_.clear();
+            bound_.clear();
+            appLog("portal: no keys, shortcut session closed (keys released)");
+        }
+        return;
+    }
     const QString want = portalWanted();
     if (want == bound_ && !session_.isEmpty()) return;
     QDBusConnection bus = portalBus();
@@ -562,6 +574,9 @@ void WaylandHotkeys::onResponse(uint response, const QVariantMap& results) {
             s.props["preferred_trigger"] = portalTrigger(k.sequence);
             list << s;
         }
+        // Alte eigene Einträge (z. B. clipline-f7 nach dem Wechsel auf F9) VOR dem Binden entfernen: hielte clipline-f7
+        // noch F9, bekäme das neue clipline-f9 von KDE gar keine Taste. (Aus dem Fork Linclip von DerGamer1313)
+        kdeCleanup(seen);
         appLog(QString("portal: session %1, binding %2").arg(session_, seen.join(", ")));
         step_ = Bind;
         bound_ = portalWanted();
