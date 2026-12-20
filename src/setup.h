@@ -14,6 +14,7 @@
 #include <QVBoxLayout>
 #include "config.h"
 #include "platform.h"
+#include "recorder.h"
 
 // Knopf, der beim Anklicken die nächste Tastenkombination aufnimmt (läuft mit jeder Qt-6-Version)
 class HotkeyButton : public QPushButton {
@@ -106,6 +107,8 @@ public:
     QWidget* buttonsPage();
     QWidget* lookPage();
     Config config() const { return cfg_; }
+    // Ersteinrichtung: Ist der PC zu schwach, ist "Sparsam" gleich vorausgewählt (sonst nur der Hinweis)
+    void setSuggestEconomy(bool on) { autoEconomy_ = on; }
 
 signals:
     void changed();
@@ -119,6 +122,9 @@ private:
     void rebuildButtons();     // Karten aller Clip-Knöpfe neu aufbauen
     QWidget* buttonCard(int i);
     void checkDuplicates();    // zwei Knöpfe mit derselben Taste?
+    QWidget* perfCard();       // Leistung (Normal/Sparsam) und Encoder (Automatisch/Grafikkarte/Prozessor)
+    void startPcCheck();       // im Hintergrund: Encoder-Probe und Prozessor-Messung (beim ersten Mal ein paar Sekunden)
+    void updatePerf();
 
     Config cfg_;
     QVBoxLayout* buttonsBox_ = nullptr;
@@ -129,6 +135,11 @@ private:
     QProgressBar* ramBar_ = nullptr;
     QualityPreview* preview_ = nullptr;
     int previewIdx_ = 0;  // Vorschau und Clip-Größe zeigen diesen Knopf (zuletzt bearbeitet)
+    QButtonGroup* perfGroup_ = nullptr;
+    QLabel *pcInfo_ = nullptr, *weakHint_ = nullptr;
+    QWidget* weakBox_ = nullptr;
+    Recorder::PcCheck pc_;
+    bool pcKnown_ = false, autoEconomy_ = false, perfTouched_ = false;
 };
 
 class SetupWizard : public QDialog {

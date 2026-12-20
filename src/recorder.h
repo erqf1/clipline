@@ -35,9 +35,30 @@ public:
     // Letzte b.seconds speichern; hat der Knopf weniger Auflösung/Bildrate/Qualität als die Aufnahme, wird umgerechnet
     void saveClip(const ClipButton& b);
 
-    static QString detectEncoder(bool forceRecheck = false);
-    // Encoder-Optionen für eine Bitrate (live = Aufnahme mit geringer Verzögerung, sonst Umrechnen eines Clips)
-    static QStringList encoderArgs(const QString& enc, qint64 bitrate, bool live);
+    // Was dieser PC kann: Hardware-Encoder, die einen echten Probe-Encode bestanden haben (in der Reihenfolge, in der
+    // sie probiert werden), und wie viele 1080p-Bilder pro Sekunde der Prozessor mit x264 schafft. Wird pro ffmpeg
+    // zwischengespeichert; der erste Aufruf dauert ein paar Sekunden.
+    struct PcCheck {
+        QStringList hardware;  // z. B. {"h264_qsv", "h264_mf"}
+        double cpuFps = 0;     // x264 "superfast", 1920x1080
+        int threads = 0;       // logische Prozessorkerne
+    };
+    static PcCheck pcCheck(bool forceRecheck = false);
+    static bool pcCheckCached();  // pcCheck() käme sofort zurück
+    // Reicht der Prozessor für diese Aufnahme, falls keine Grafikkarte kodiert? (Grundlage für "Sparsam empfohlen")
+    static bool weakFor(const PcCheck& pc, const Config& rec, QSize native);
+    // Encoder in der Reihenfolge, in der sie probiert werden; der letzte ist immer libx264
+    static QStringList encoderChain(const QString& mode, bool forceRecheck = false);
+    static QString detectEncoder(bool forceRecheck = false) { return encoderChain("auto", forceRecheck).value(0); }
+    static QString encoderName(const QString& enc);  // für Anzeige und Protokoll
+    // Encoder-Optionen für eine Bitrate (live = Aufnahme mit geringer Verzögerung, sonst Umrechnen eines Clips;
+    // fast = libx264 "ultrafast" für schwache Prozessoren)
+    static QStringList encoderArgs(const QString& enc, qint64 bitrate, bool live, bool fast = false);
+    static QStringList hwDeviceArgs(const QString& enc);  // globale Optionen vor den Eingängen (VA-API-Gerät)
+    static QString pixelFilter(const QString& enc);       // Pixelformat (+ Hochladen) am Ende der Videofilter
+    double measuredFps() const { return measuredFps_; }   // zuletzt gemessene Bildrate, 0 = noch keine
+    bool tooSlow() const { return slowWindows_ > 0; }     // kommt gerade nicht hinterher
+    int targetFps() const { return cfg_.fps; }
 
 signals:
     void stateChanged();
@@ -64,13 +85,16 @@ private:
     bool captureChanged(const Config& a, const Config& b) const;
     bool fallBack(const QString& err);
     bool adaptToFfmpeg(const QString& err);  // neues ffmpeg lehnt eine Option/einen Filter ab -> ohne weiter
-    void checkFrameRate(qint64 now);  // echte Bildrate messen, ins Protokoll, bei viel zu wenig einmal warnen  // Aufnahme startet nicht: einfachere Aufnahmeart / Software-Encoder probieren
+    bool checkFrameRate(qint64 now);  // true = hat die Aufnahme neu gestartet  // echte Bildrate messen, ins Protokoll, bei viel zu wenig einmal warnen  // Aufnahme startet nicht: einfachere Aufnahmeart / Software-Encoder probieren
     MicTuning tuning() const;
     bool startWayland();  // false = Portal-Dialog läuft noch / nicht möglich
     void applyTuning();
 
     Config cfg_;
     QString encoder_;
+    QStringList chain_;        // Encoder, die noch probiert werden können (encoder_ zuerst)
+    bool x264Fast_ = false;    // libx264 kam nicht hinterher: "ultrafast" bis zum Beenden
+    double measuredFps_ = 0;
     QProcess* proc_ = nullptr;
     QProcess* gst_ = nullptr;          // Linux/Wayland: GStreamer liefert die Bilder an ffmpeg
     WaylandCapture* wayland_ = nullptr;

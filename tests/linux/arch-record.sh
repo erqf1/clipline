@@ -1,0 +1,29 @@
+#!/bin/bash
+# Aufnahme mit dem neuesten ffmpeg (Arch Linux, ffmpeg 9): echter Clip unter X11 (Xvfb) mit Systemton über PipeWire.
+# Genau hier scheiterte Clipline bis 1.10.1: ffmpeg 9 lehnt -thread_queue_size vor Eingängen ab, jede Aufnahme mit
+# Ton brach sofort ab. Dazu der Fall "künftiges ffmpeg lehnt weitere Optionen ab" (tools/selftest.sh).
+# Aufruf: arch-record.sh <clipline-programm> <arbeitsordner>
+set -u
+if [ -z "${CLIPLINE_INNER:-}" ]; then
+    export CLIPLINE_INNER=1
+    exec dbus-run-session -- bash "$0" "$@"
+fi
+BIN="$(realpath "$1")"
+OUT="$2"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$OUT"
+export XDG_RUNTIME_DIR="$OUT/xdg"
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+echo "ffmpeg: $(ffmpeg -hide_banner -version | head -1)"
+pipewire > "$OUT/pipewire.log" 2>&1 &
+sleep 1
+wireplumber > "$OUT/wireplumber.log" 2>&1 &
+pipewire-pulse > "$OUT/pipewire-pulse.log" 2>&1 &
+sleep 3
+# Ohne Soundkarte: eine Null-Senke als Standardausgabe, ihr Monitor ist der "Systemton"
+pactl load-module module-null-sink sink_name=clipline_test > /dev/null && pactl set-default-sink clipline_test
+pactl info | grep -E "Server Name|Default Sink" || echo "WARN no PulseAudio server - checking without sound"
+bash "$DIR/../../tools/selftest.sh" "$BIN"
+rc=$?
+[ $rc -ne 0 ] && tail -n 20 "$OUT/pipewire-pulse.log"
+exit $rc

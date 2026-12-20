@@ -42,7 +42,14 @@ struct Config {
     QString waylandToken;     // Linux/Wayland: gemerkte Bildschirmfreigabe (kein Portal-Dialog bei jedem Start)
     bool systemKey = false;   // Linux/Wayland: Taste liegt als Befehl "clipline --save" in den Systemeinstellungen
     bool firstRunDone = false;
+    // Leistung: "normal" oder "eco" (Sparsam: höchstens 720p mit 30 fps, wenig Bitrate, schnellster Software-Encoder).
+    // Für schwache PCs und Laptops mit integrierter Grafik; wird dort vorgeschlagen.
+    QString performance = "normal";
+    QString encoderMode = "auto";    // "auto" (Grafikkarte, sonst Prozessor), "gpu" (nur Grafikkarte), "cpu" (Prozessor)
     QList<ClipButton> extraButtons;  // Clip-Knopf 2, 3, …
+
+    bool economy() const { return performance == "eco"; }
+    ClipButton effective(const ClipButton& b) const;  // was dieser Knopf wirklich bekommt (Sparsam begrenzt)
 
     static Config load();
     void save() const;

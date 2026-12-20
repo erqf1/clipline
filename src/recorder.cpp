@@ -12,6 +12,8 @@
 #include <QSet>
 #include <QSettings>
 #include <QTemporaryFile>
+#include <QThread>
+#include <mutex>
 #include "i18n.h"
 #if defined(Q_OS_LINUX)
 #include <QStandardPaths>
@@ -77,6 +79,7 @@ static const QStringList kOptionalOptions = {
     "max_muxing_queue_size", "probesize", "tune", "preset", "rc", "maxrate", "bufsize", "realtime", "usage", "quality",
     "scenario", "rate_control", "bf"};
 static QSet<QString> droppedOptions;  // in dieser Sitzung abgelehnt (nach einem ffmpeg-Update neu gelernt)
+static std::mutex droppedMutex;       // die PC-Prüfung lernt evtl. im Hintergrund mit
 
 // Ton-Filter, ohne die es auch geht (Ton-Sync, Rauschunterdrückung, Sperre). Lautstärke und Mischen sind Pflicht.
 static const QStringList kOptionalFilters = {"aresample", "afftdn", "agate"};
@@ -85,6 +88,7 @@ static QSet<QString> missingFilters;        // "afftdn"
 
 // "name=a=1:b=2" ohne abgelehnte Optionen; leer, wenn ffmpeg den Filter nicht hat
 static QString optionalFilter(const QString& spec) {
+    std::lock_guard<std::mutex> lock(droppedMutex);
     const QString name = spec.section('=', 0, 0);
     if (missingFilters.contains(name)) return {};
     if (!spec.contains('=')) return spec;
@@ -94,7 +98,10 @@ static QString optionalFilter(const QString& spec) {
     return kept.isEmpty() ? name : name + "=" + kept.join(':');
 }
 
+static bool learnRejected(const QString& err);
+
 static QStringList withoutDropped(const QStringList& args) {
+    std::lock_guard<std::mutex> lock(droppedMutex);
     if (droppedOptions.isEmpty()) return args;
     QStringList out;
     for (int i = 0; i < args.size(); ++i) {
@@ -109,7 +116,10 @@ static QStringList withoutDropped(const QStringList& args) {
 
 // ffmpeg ist sofort mit einer abgelehnten Option/einem abgelehnten Filter ausgestiegen: merken und ohne sie neu
 // starten. true = es gibt etwas wegzulassen. (Aus dem Fork Linclip von DerGamer1313)
-bool Recorder::adaptToFfmpeg(const QString& err) {
+bool Recorder::adaptToFfmpeg(const QString& err) { return learnRejected(err); }
+
+static bool learnRejected(const QString& err) {
+    std::lock_guard<std::mutex> lock(droppedMutex);
     static const QRegularExpression optRe(
         R"(Option (\S+) \([^)]*\) cannot be applied|Unrecognized option '-?([^']+)'|Error setting option (\S+) to value|Failed to set value '[^']*' for option '([^']+)')");
     const auto m = optRe.match(err);
@@ -161,39 +171,175 @@ Recorder::Recorder(QObject* parent) : QObject(parent) {
 
 Recorder::~Recorder() { stop(); }
 
-// Ersten funktionierenden Hardware-Encoder finden; Ergebnis wird pro ffmpeg-Datei zwischengespeichert
-QString Recorder::detectEncoder(bool forceRecheck) {
+// ---------------------------------------------------------------- Encoder und Leistung des PCs
+// Hardware-Encoder in der Reihenfolge, in der sie probiert werden. Windows: Media Foundation (h264_mf mit
+// hw_encoding) läuft über den Grafiktreiber und klappt meist auch auf älteren Intel-/AMD-Chips, auf denen Quick Sync
+// (h264_qsv) oder AMF nicht öffnen. Linux: VA-API für Intel/AMD.
+static QStringList hardwareCandidates() {
+#if defined(Q_OS_WIN)
+    return {"h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"};
+#elif defined(Q_OS_MAC)
+    return {"h264_videotoolbox"};
+#else
+    return {"h264_nvenc", "h264_vaapi"};
+#endif
+}
+
+// Linux: erstes Render-Gerät (/dev/dri/renderD128 …), CLIPLINE_VAAPI_DEVICE überschreibt
+static QString vaapiDevice() {
+    const QString env = qEnvironmentVariable("CLIPLINE_VAAPI_DEVICE");
+    if (!env.isEmpty()) return env;
+    const QStringList nodes = QDir("/dev/dri").entryList({"renderD*"}, QDir::System, QDir::Name);
+    return nodes.isEmpty() ? QString() : "/dev/dri/" + nodes.first();
+}
+
+QStringList Recorder::hwDeviceArgs(const QString& enc) {
+    if (enc == "h264_vaapi" && !vaapiDevice().isEmpty()) return {"-vaapi_device", vaapiDevice()};
+    return {};
+}
+
+QString Recorder::pixelFilter(const QString& enc) {
+    if (enc == "libx264") return "format=yuv420p";
+    if (enc == "h264_vaapi") return "format=nv12,hwupload";
+    return "format=nv12";
+}
+
+QString Recorder::encoderName(const QString& enc) {
+    if (enc == "h264_nvenc") return "NVIDIA NVENC";
+    if (enc == "h264_amf") return "AMD AMF";
+    if (enc == "h264_qsv") return "Intel Quick Sync";
+    if (enc == "h264_mf") return "Media Foundation";
+    if (enc == "h264_vaapi") return "VA-API";
+    if (enc == "h264_videotoolbox") return "VideoToolbox";
+    return "x264";
+}
+
+// Ein Encoder zählt erst, wenn er wirklich kodiert: 1 s 720p30 mit genau den Optionen der Aufnahme. Nur "gibt es"
+// reicht nicht - auf vielen PCs mit integrierter Grafik ist h264_qsv/h264_amf eingebaut, öffnet aber nicht.
+// ffmpeg kurz ausführen; lehnt es eine verzichtbare Option ab, ohne sie wiederholen (wie bei der Aufnahme)
+static bool runShort(const QString& ff, const QStringList& args, int ms, bool* finished, QString* err) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        QProcess p;
+        p.start(ff, withoutDropped(args));
+        *finished = p.waitForFinished(ms);
+        if (!*finished) {
+            p.kill();
+            p.waitForFinished(1000);
+        }
+        *err = QString::fromUtf8(p.readAllStandardError());
+        if (*finished && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) return true;
+        if (!*finished || !learnRejected(*err)) return false;
+    }
+    return false;
+}
+
+static bool probeEncoder(const QString& ff, const QString& enc, QString* why) {
+    QStringList args = {"-hide_banner", "-v", "error"};
+    args << Recorder::hwDeviceArgs(enc) << "-f" << "lavfi" << "-i" << "testsrc2=s=1280x720:r=30:d=1" << "-vf"
+         << Recorder::pixelFilter(enc) << Recorder::encoderArgs(enc, 4000000, true) << "-g" << "30" << "-f" << "null" << "-";
+    bool finished = false;
+    QString err;
+    const bool ok = runShort(ff, args, 20000, &finished, &err);
+    if (!ok && why) {
+        // Die eigentliche Ursache steht vor den Folgefehlern ("Nothing was written", "Conversion failed")
+        QStringList lines;
+        for (const QString& l : err.split('\n', Qt::SkipEmptyParts))
+            if (!l.contains("Nothing was written") && !l.contains("Conversion failed") && !l.contains("Error while filtering"))
+                lines << l.trimmed();
+        *why = !finished ? QString("no answer in 20 s") : lines.isEmpty() ? QString("failed") : lines.mid(0, 2).join(" / ");
+    }
+    return ok;
+}
+
+// Wie viele 1080p-Bilder pro Sekunde schafft der Prozessor mit x264 ("superfast", wie bei der Aufnahme)?
+static double cpuBenchmark(const QString& ff) {
+    QStringList args = {"-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=2", "-vf", "format=yuv420p"};
+    args << Recorder::encoderArgs("libx264", 10000000, true) << "-f" << "null" << "-";
+    bool finished = false;
+    QString err;
+    runShort(ff, {"-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=0.1", "-f", "null", "-"}, 15000, &finished, &err);
+    QElapsedTimer t;  // ffmpeg ist jetzt im Dateicache, gemessen wird nur das Kodieren
+    t.start();
+    if (!runShort(ff, args, 60000, &finished, &err)) return finished ? 0 : 120.0 / 60.0;  // > 1 min für 2 s Video
+    return 120.0 / std::max(0.05, t.elapsed() / 1000.0);
+}
+
+bool Recorder::pcCheckCached() {
     QSettings s("WSoftware", "Clipline");
     const QString ff = ffmpegPath();
-    const QString key = ff + "|" + QString::number(QFileInfo(ff).lastModified().toSecsSinceEpoch());
-    if (!forceRecheck && s.value("encoderKey").toString() == key && !s.value("encoder").toString().isEmpty())
-        return s.value("encoder").toString();
-    QStringList candidates;
-#if defined(Q_OS_WIN)
-    candidates = {"h264_nvenc", "h264_amf", "h264_qsv"};
-#elif defined(Q_OS_MAC)
-    candidates = {"h264_videotoolbox"};
-#else
-    candidates = {"h264_nvenc"};
-#endif
-    QString found = "libx264";
-    for (const QString& enc : candidates) {
+    const QString key = QString("v2|%1|%2|%3").arg(ff).arg(QFileInfo(ff).lastModified().toSecsSinceEpoch()).arg(QThread::idealThreadCount());
+    return s.value("pc/key").toString() == key;
+}
+
+Recorder::PcCheck Recorder::pcCheck(bool forceRecheck) {
+    static std::mutex m;  // Einstellungsfenster und Aufnahme können gleichzeitig fragen
+    std::lock_guard<std::mutex> lock(m);
+    QSettings s("WSoftware", "Clipline");
+    const QString ff = ffmpegPath();
+    PcCheck pc;
+    pc.threads = QThread::idealThreadCount();
+    // Neu prüfen, wenn sich ffmpeg ändert (Update) - "v2": seit 1.11 mit Probe-Encode, VA-API und Media Foundation
+    const QString key = QString("v2|%1|%2|%3").arg(ff).arg(QFileInfo(ff).lastModified().toSecsSinceEpoch()).arg(pc.threads);
+    if (!forceRecheck && s.value("pc/key").toString() == key) {
+        pc.hardware = s.value("pc/hardware").toStringList();
+        pc.cpuFps = s.value("pc/cpuFps").toDouble();
+        return pc;
+    }
+    // Was ffmpeg überhaupt eingebaut hat (spart bei fehlenden Encodern die Probe)
+    QString built;
+    {
         QProcess p;
-        p.start(ff, {"-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=0.3",
-                     "-pix_fmt", "nv12", "-c:v", enc, "-f", "null", "-"});
-        if (p.waitForFinished(15000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
-            found = enc;
-            break;
+        p.start(ff, {"-hide_banner", "-encoders"});
+        if (p.waitForFinished(15000)) built = QString::fromUtf8(p.readAllStandardOutput());
+    }
+    QStringList log;
+    for (const QString& enc : hardwareCandidates()) {
+        if (!built.isEmpty() && !built.contains(QRegularExpression("\\s" + enc + "\\s"))) {
+            log << enc + " not in ffmpeg";
+            continue;
+        }
+        if (enc == "h264_vaapi" && vaapiDevice().isEmpty()) {
+            log << enc + " no /dev/dri/renderD*";
+            continue;
+        }
+        QString why;
+        if (probeEncoder(ff, enc, &why)) {
+            pc.hardware << enc;
+            log << enc + " ok";
+        } else {
+            log << QString("%1 failed (%2)").arg(enc, why.left(160));
         }
     }
-    s.setValue("encoder", found);
-    s.setValue("encoderKey", key);
-    return found;
+    pc.cpuFps = cpuBenchmark(ff);
+    appLog(QString("encoders: %1; processor: %2 threads, x264 about %3 fps at 1080p")
+               .arg(log.join(", ")).arg(pc.threads).arg(pc.cpuFps, 0, 'f', 0));
+    s.setValue("pc/hardware", pc.hardware);
+    s.setValue("pc/cpuFps", pc.cpuFps);
+    s.setValue("pc/key", key);
+    return pc;
+}
+
+// Schwach heißt: Keine Grafikkarte kodiert, und der Prozessor schafft die Aufnahme nicht mit genug Reserve (Aufnahme,
+// Skalieren und Spiel laufen ja auch noch). Zwei Kerne oder weniger zählen immer als schwach.
+bool Recorder::weakFor(const PcCheck& pc, const Config& rec, QSize native) {
+    if (!pc.hardware.isEmpty() && rec.encoderMode != "cpu") return false;
+    if (pc.threads > 0 && pc.threads <= 2) return true;
+    const QSize out = captureSize(rec, native);
+    const double need = double(out.width()) * out.height() * rec.fps;  // Pixel pro Sekunde
+    const double have = 1920.0 * 1080.0 * pc.cpuFps;
+    return pc.cpuFps > 0 && have < 1.6 * need;
+}
+
+QStringList Recorder::encoderChain(const QString& mode, bool forceRecheck) {
+    const PcCheck pc = pcCheck(forceRecheck);  // auch bei "Prozessor": die Messung entscheidet über "Sparsam empfohlen"
+    if (mode == "cpu") return {"libx264"};
+    return pc.hardware + QStringList{"libx264"};
 }
 
 bool Recorder::captureChanged(const Config& a, const Config& b) const {
     return a.monitor != b.monitor || a.height != b.height || a.fps != b.fps || a.quality != b.quality ||
-           a.systemAudio != b.systemAudio || a.mic != b.mic;
+           a.systemAudio != b.systemAudio || a.mic != b.mic || a.performance != b.performance ||
+           a.encoderMode != b.encoderMode;
 }
 
 MicTuning Recorder::tuning() const {
@@ -223,7 +369,11 @@ void Recorder::setConfig(const Config& c) {
     const bool restart = captureChanged(cfg_, c) && wanted_;
     const Config old = cfg_;
     cfg_ = c;
+    if (old.encoderMode != c.encoderMode) encoder_.clear();  // Encoder neu wählen
     if (restart) {
+        warnedSlow_ = false;  // neue Einstellungen: neu messen, neu melden
+        slowWindows_ = 0;
+        measuredFps_ = 0;
         audioOk_ = true;
         stop();
         start();
@@ -242,7 +392,12 @@ void Recorder::setMicMuted(bool muted) {
 void Recorder::start() {
     wanted_ = true;
     fails_ = 0;
-    if (encoder_.isEmpty()) encoder_ = detectEncoder();
+    if (encoder_.isEmpty()) {
+        chain_ = encoderChain(cfg_.encoderMode);
+        encoder_ = chain_.value(0, "libx264");
+        if (cfg_.encoderMode == "gpu" && encoder_ == "libx264")
+            emit warning(L("No graphics card encoder works on this PC. Recording uses the processor."));
+    }
     launch();
 }
 
@@ -319,7 +474,7 @@ double Recorder::bufferedSeconds() const {
     return std::min<double>(cfg_.clipSeconds, (clock_.elapsed() - chunks_.front().t) / 1000.0);
 }
 
-QStringList Recorder::encoderArgs(const QString& enc, qint64 br, bool live) {
+QStringList Recorder::encoderArgs(const QString& enc, qint64 br, bool live, bool fast) {
     const QString b = QString::number(br), maxr = QString::number(br * 3 / 2), buf = QString::number(br * 2);
     if (enc == "h264_nvenc")
         return live ? QStringList{"-c:v", enc, "-preset", "p4", "-tune", "ll", "-rc", "vbr", "-b:v", b, "-maxrate", maxr, "-bufsize", buf}
@@ -330,10 +485,17 @@ QStringList Recorder::encoderArgs(const QString& enc, qint64 br, bool live) {
         return {"-c:v", enc, "-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak", "-b:v", b,
                 "-maxrate", maxr, "-bufsize", buf};
     if (enc == "h264_qsv") return {"-c:v", enc, "-preset", live ? "faster" : "medium", "-b:v", b, "-maxrate", maxr, "-bufsize", buf};
+    // Media Foundation: nur der Hardware-Encoder des Grafiktreibers (sonst nimmt Windows evtl. seinen Software-Encoder)
+    if (enc == "h264_mf") return {"-c:v", enc, "-hw_encoding", "1", "-b:v", b, "-maxrate", maxr};
+    // VA-API (Intel/AMD unter Linux): ohne B-Frames, damit die Aufnahme ohne Verzögerung im Puffer landet
+    if (enc == "h264_vaapi")
+        return live ? QStringList{"-c:v", enc, "-bf", "0", "-b:v", b, "-maxrate", maxr, "-bufsize", buf}
+                    : QStringList{"-c:v", enc, "-b:v", b, "-maxrate", maxr, "-bufsize", buf};
     if (enc == "h264_videotoolbox")
         return live ? QStringList{"-c:v", enc, "-realtime", "1", "-b:v", b, "-maxrate", maxr, "-bufsize", buf}
                     : QStringList{"-c:v", enc, "-b:v", b, "-maxrate", maxr, "-bufsize", buf};
-    return live ? QStringList{"-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency", "-b:v", b, "-maxrate", maxr, "-bufsize", buf}
+    // Software: "ultrafast" braucht etwa halb so viel Rechenzeit wie "superfast" (Sparsam / Prozessor kommt nicht mit)
+    return live ? QStringList{"-c:v", "libx264", "-preset", fast ? "ultrafast" : "superfast", "-tune", "zerolatency", "-b:v", b, "-maxrate", maxr, "-bufsize", buf}
                 : QStringList{"-c:v", "libx264", "-preset", "veryfast", "-b:v", b, "-maxrate", maxr, "-bufsize", buf};
 }
 
@@ -345,6 +507,7 @@ QStringList Recorder::buildArgs(bool withAudio) {
     const QString fps = QString::number(cfg_.fps);
     // stdin bleibt offen, damit "q" ffmpeg sauber beendet
     QStringList a = {"-hide_banner", "-loglevel", "error"};
+    a << hwDeviceArgs(encoder_);  // VA-API: Gerät vor allen Eingängen
     QString vpre;            // Filter vor der Skalierung
     int audioInputs = 0;
     int micInput = -1;  // Eingang mit dem Mikrofon, falls ffmpeg es selbst einliest (macOS/Linux)
@@ -433,7 +596,7 @@ QStringList Recorder::buildArgs(bool withAudio) {
     // Video: skalieren + Pixelformat für den Encoder
     QString vf = vpre;
     if (out != native && !inputScaled) vf += QString("scale=%1:%2:flags=bicubic,").arg(out.width()).arg(out.height());
-    vf += encoder_ == "libx264" ? "format=yuv420p" : "format=nv12";
+    vf += pixelFilter(encoder_);
     QStringList fc = {QString("[0:v]%1[v]").arg(vf)};
     // macOS/Linux: Mikrofon (Rauschunterdrückung, Sperre, Lautstärke, stumm) und Systemton-Lautstärke als
     // ffmpeg-Filter. Unter Windows erledigt das alles der eigene Ton-Mischer (sysAudio_), dort nichts doppelt.
@@ -464,7 +627,7 @@ QStringList Recorder::buildArgs(bool withAudio) {
     if (!amap.isEmpty()) a << "-map" << amap;
 
     native_ = native;
-    a << encoderArgs(encoder_, qint64(videoBitrate(cfg_, native)), true);
+    a << encoderArgs(encoder_, qint64(videoBitrate(cfg_, native)), true, cfg_.economy() || x264Fast_);
     const QString gop = fps;  // ein Keyframe pro Sekunde -> Clips starten genau
     // Keyframe jede Sekunde und SPS/PPS vor jedem Paket -> jeder Ausschnitt aus dem Puffer ist abspielbar.
     // Nicht nur "freq=keyframe": AMF markiert die erzwungenen Keyframes nicht immer als solche, dann fehlten
@@ -529,7 +692,8 @@ void Recorder::launch() {
     proc_->start(ffmpegPath(), args);
     appLog(QString("record: start %1, %2x%3 -> %4x%5 @ %6 fps, %7%8").arg(gst_ ? "Wayland" : "screen")
                .arg(native_.width()).arg(native_.height()).arg(captureSize(cfg_, native_).width())
-               .arg(captureSize(cfg_, native_).height()).arg(cfg_.fps).arg(encoder_, withAudio ? ", with sound" : ""));
+               .arg(captureSize(cfg_, native_).height()).arg(cfg_.fps).arg(encoder_ == "libx264" && (cfg_.economy() || x264Fast_) ? "libx264 ultrafast" : encoder_,
+                                  withAudio ? ", with sound" : ""));
 #if defined(Q_OS_LINUX)
     if (gst_) {
         // Jeder GStreamer-Start bekommt eine eigene PipeWire-Verbindung (die alte gehörte dem beendeten Prozess)
@@ -628,9 +792,9 @@ void Recorder::checkStall() {
         return;
     }
 #endif
+    if (checkFrameRate(now)) return;  // hat die Aufnahme gerade selbst neu gestartet
     const bool hadVideo = lastVideo_ >= launchedAt_;
     if (hadVideo) noFrameStarts_ = 0;
-    checkFrameRate(now);
     if (now - (hadVideo ? lastVideo_ : launchedAt_) < (hadVideo ? kStallMs : kFirstFrameMs)) return;
     ++stallRestarts_;
     appLog(QString("record: no picture for %1 s, restarting").arg((now - (hadVideo ? lastVideo_ : launchedAt_)) / 1000));
@@ -642,29 +806,50 @@ void Recorder::checkStall() {
 // Wie viele Bilder kommen wirklich an? Alle 10 s messen (die ersten 5 s nach dem Start zählen nicht: Anlauf).
 // Ins Protokoll jede Minute, deutlich zu wenig (unter 40 %) zweimal hintereinander: einmal Hinweis an den Nutzer -
 // sonst merkt man erst am fertigen Clip, dass er ruckelt.
-void Recorder::checkFrameRate(qint64 now) {
+bool Recorder::checkFrameRate(qint64 now) {
     if (fpsSince_ < 0 || fpsSince_ < launchedAt_ + 5000) {
         if (now >= launchedAt_ + 5000) {
             fpsSince_ = now;
             fpsFrames_ = 0;
         }
-        return;
+        return false;
     }
-    if (now - fpsSince_ < 10000) return;
-    const double fps = fpsFrames_ * 1000.0 / double(now - fpsSince_);
+    if (now - fpsSince_ < 10000) return false;
+    double fps = fpsFrames_ * 1000.0 / double(now - fpsSince_);
+    // Test: Aufnahme kommt nicht hinterher (prüft Meldung und Anzeige ohne wirklich langsamen Rechner)
+    if (qEnvironmentVariableIsSet("CLIPLINE_TESTSLOW")) fps = std::min(fps, cfg_.fps * 0.4);
     fpsSince_ = now;
     fpsFrames_ = 0;
-    const bool slow = fps < 0.4 * cfg_.fps;
+    measuredFps_ = fps;
+    // Unter 75 % der eingestellten Rate: Die Aufnahme kommt nicht hinterher (Clips ruckeln sichtbar)
+    const bool slow = fps < 0.75 * cfg_.fps;
     slowWindows_ = slow ? slowWindows_ + 1 : 0;
     if (lastFpsLog_ < 0 || now - lastFpsLog_ >= 60000 || slowWindows_ == 1) {
         lastFpsLog_ = now;
-        appLog(QString("record: %1 fps (set: %2)%3").arg(fps, 0, 'f', 1).arg(cfg_.fps).arg(slow ? ", TOO SLOW" : ""));
+        appLog(QString("record: %1 fps (set: %2, %3%4)%5").arg(fps, 0, 'f', 1).arg(cfg_.fps).arg(encoder_)
+                   .arg(encoder_ == "libx264" ? (cfg_.economy() || x264Fast_ ? " ultrafast" : " superfast") : "")
+                   .arg(slow ? ", TOO SLOW" : ""));
     }
-    if (slowWindows_ >= 2 && !warnedSlow_) {
+    if (slowWindows_ < 2) return false;
+    // Software-Encoder zu langsam: erst selbst auf die schnellste Stufe gehen (kostet einmal den Puffer)
+    if (encoder_ == "libx264" && !cfg_.economy() && !x264Fast_) {
+        x264Fast_ = true;
+        slowWindows_ = 0;
+        appLog("record: processor can't keep up, switching x264 to ultrafast");
+        launch();
+        return true;
+    }
+    if (!warnedSlow_) {
         warnedSlow_ = true;
-        emit warning(L("Recording only reaches %1 fps instead of %2. Choose a lower resolution or frame rate under Settings, Clip keys.")
-                         .arg(int(std::lround(fps))).arg(cfg_.fps));
+        appLog(QString("record: can't keep up (%1 of %2 fps, %3, %4)").arg(fps, 0, 'f', 1).arg(cfg_.fps).arg(encoder_)
+                   .arg(cfg_.economy() ? "economy" : "normal"));
+        emit warning(cfg_.economy()
+                         ? L("Recording only reaches %1 fps instead of %2. Choose a lower resolution or frame rate under Settings, Clip keys.")
+                               .arg(int(std::lround(fps))).arg(cfg_.fps)
+                         : L("Clipline can't keep up: recording only reaches %1 of %2 fps. Switch to Economy under Settings, Clip keys.")
+                               .arg(int(std::lround(fps))).arg(cfg_.fps));
     }
+    return false;
 }
 
 void Recorder::onFinished() {
@@ -699,7 +884,8 @@ void Recorder::onFinished() {
 #if defined(Q_OS_WIN)
     const bool audioFault = err.contains("clipline_audio");
 #else
-    const bool audioFault = !err.contains(QRegularExpression("Error while opening encoder|nvenc|vaapi|videotoolbox",
+    const bool audioFault = !err.contains(QRegularExpression("Error while opening encoder|nvenc|vaapi|videotoolbox|hwupload|"
+                                                             "Device creation failed|hardware device|libva|x11grab|xcb",
                                                              QRegularExpression::CaseInsensitiveOption));
 #endif
     if (quick && fails_ >= 2 && audioFault && audioOk_ && (cfg_.systemAudio || !cfg_.mic.isEmpty())) {
@@ -721,7 +907,8 @@ void Recorder::onFinished() {
 bool Recorder::fallBack(const QString& err) {
     const bool encoderFault =
         encoder_ != "libx264" &&
-        err.contains(QRegularExpression("nvenc|amf|qsv|mfx|videotoolbox|encoder|OpenEncodeSession",
+        err.contains(QRegularExpression("nvenc|amf|qsv|mfx|vpl|videotoolbox|vaapi|libva|hwupload|MFT|h264_mf|encoder|"
+                                        "OpenEncodeSession|Device creation failed",
                                         QRegularExpression::CaseInsensitiveOption));
     auto useGdi = [&] {
 #if defined(Q_OS_WIN)
@@ -733,16 +920,20 @@ bool Recorder::fallBack(const QString& err) {
         return false;
 #endif
     };
+    // Nächster Encoder der Kette (die nächste Grafikkarten-Variante, zuletzt der Prozessor)
     auto useSoftware = [&] {
         if (encoder_ == "libx264") return false;
-        appLog(QString("record: encoder %1 does not work here, using libx264 instead").arg(encoder_));
-        encoder_ = "libx264";
+        chain_.removeAll(encoder_);
+        const QString next = chain_.value(0, "libx264");
+        appLog(QString("record: encoder %1 does not work here, using %2 instead").arg(encoder_, next));
+        encoder_ = next;
         return true;
     };
     return encoderFault ? useSoftware() || useGdi() : useGdi() || useSoftware();
 }
 
-void Recorder::saveClip(const ClipButton& button) {
+void Recorder::saveClip(const ClipButton& wanted) {
+    const ClipButton button = cfg_.effective(wanted);  // Sparsam: nie mehr als aufgenommen wird
     // Nie mehr als aufgenommen wird (die Aufnahme hält die Länge des längsten Knopfs)
     const int secs = std::clamp(button.seconds, 1, cfg_.clipSeconds);
     // Ohne ein einziges Bild seit dem (Neu-)Start wird ffmpeg den Clip nicht schreiben können
@@ -793,11 +984,12 @@ void Recorder::saveClip(const ClipButton& button) {
     const QSize outSize = captureSize(target, native_);
     const bool reencode = outSize != captureSize(cfg_, native_) || button.fps < cfg_.fps || button.quality < cfg_.quality;
     if (!reencode) return copyClip(tmp, out, secs, wantAudio);
-    QStringList args = {"-hide_banner", "-loglevel", "error", "-y", "-probesize", "32M", "-sseof", QString("-%1").arg(secs),
-                        "-i", tmp->fileName(), "-map", "0:v:0", "-map", "0:a?", "-vf",
-                        QString("scale=%1:%2:flags=bicubic,fps=%3,format=%4").arg(outSize.width()).arg(outSize.height())
-                            .arg(std::min(button.fps, cfg_.fps)).arg(encoder_ == "libx264" ? "yuv420p" : "nv12")};
-    args << encoderArgs(encoder_, qint64(videoBitrate(target, native_)), false);
+    QStringList args = {"-hide_banner", "-loglevel", "error", "-y"};
+    args << hwDeviceArgs(encoder_) << "-probesize" << "32M" << "-sseof" << QString("-%1").arg(secs) << "-i" << tmp->fileName()
+         << "-map" << "0:v:0" << "-map" << "0:a?" << "-vf"
+         << QString("scale=%1:%2:flags=bicubic,fps=%3,%4").arg(outSize.width()).arg(outSize.height())
+                .arg(std::min(button.fps, cfg_.fps)).arg(pixelFilter(encoder_));
+    args << encoderArgs(encoder_, qint64(videoBitrate(target, native_)), false, cfg_.economy() || x264Fast_);
     args << "-g" << QString::number(std::min(button.fps, cfg_.fps)) << "-c:a" << "copy" << "-avoid_negative_ts" << "make_zero"
          << "-movflags" << "+faststart" << out;
     runFfmpeg(args, [this, tmp, out, secs, wantAudio](bool ok, const QByteArray&, const QString&) {

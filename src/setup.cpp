@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <QContextMenuEvent>
 #include <QPointer>
+#include <QThread>
 #include <memory>
 #include <thread>
 #include <QDir>
@@ -412,6 +413,120 @@ void ConfigPages::updateRam() {
         preview_->setCaptureHeight(captureSize(cfg_.withButton(pb), pn).height(), pn.height());
         if (previewTitle_) previewTitle_->setText(L("Preview: clip button %1").arg(pi + 1));
     }
+    updatePerf();
+}
+
+// ---------------------------------------------------------------- Leistung
+static QWidget* segmented(const QStringList& names, int current, QButtonGroup** out);
+
+QWidget* ConfigPages::perfCard() {
+    auto* card = new QFrame;
+    card->setObjectName("card");
+    auto* cv = new QVBoxLayout(card);
+    cv->setContentsMargins(16, 12, 16, 14);
+    cv->setSpacing(8);
+    auto* form = new QFormLayout;
+    form->setSpacing(8);
+    QWidget* seg = segmented({L("Normal"), L("Economy")}, cfg_.economy() ? 1 : 0, &perfGroup_);
+    form->addRow(L("Performance"), seg);
+    auto* enc = new QComboBox;
+    enc->setObjectName("encoderMode");
+    enc->addItem(L("Automatic"), "auto");
+    enc->addItem(L("Graphics card"), "gpu");
+    enc->addItem(L("Processor"), "cpu");
+    enc->setCurrentIndex(std::max(0, enc->findData(cfg_.encoderMode)));
+    enc->setToolTip(L("Automatic uses the graphics card if it can encode video, otherwise the processor."));
+    form->addRow(L("Encoder"), enc);
+    cv->addLayout(form);
+    cv->addWidget(label(L("Economy records at most 720p with 30 fps and a lower bitrate. Good for weak PCs and laptops with integrated graphics."), "muted"));
+    pcInfo_ = label(QString(), "muted");
+    cv->addWidget(pcInfo_);
+    // Hinweis "PC zu schwach" mit einem Knopf, der Sparsam einschaltet
+    weakBox_ = new QWidget;
+    auto* wh = new QHBoxLayout(weakBox_);
+    wh->setContentsMargins(0, 2, 0, 0);
+    wh->setSpacing(10);
+    weakHint_ = label(QString());
+    weakHint_->setStyleSheet(QString("font-weight:600;color:%1;").arg(makePalette(cfg_.accent, cfg_.dark).accent.name()));
+    wh->addWidget(weakHint_, 1);
+    auto* useEco = new QPushButton(L("Use Economy"));
+    useEco->setObjectName("useEconomy");
+    wh->addWidget(useEco, 0, Qt::AlignVCenter);
+    weakBox_->hide();
+    cv->addWidget(weakBox_);
+
+    auto setEco = [this](bool eco) {
+        cfg_.performance = eco ? "eco" : "normal";
+        if (QAbstractButton* b = perfGroup_->button(eco ? 1 : 0)) b->setChecked(true);
+        updateRam();
+        emit changed();
+    };
+    connect(perfGroup_, &QButtonGroup::idClicked, this, [this, setEco](int id) { perfTouched_ = true; setEco(id == 1); });
+    connect(useEco, &QPushButton::clicked, this, [this, setEco] { perfTouched_ = true; setEco(true); });
+    connect(enc, &QComboBox::currentIndexChanged, this, [this, enc] {
+        cfg_.encoderMode = enc->currentData().toString();
+        updatePerf();
+        emit changed();
+    });
+    startPcCheck();
+    return card;
+}
+
+void ConfigPages::startPcCheck() {
+    if (Recorder::pcCheckCached()) {
+        pc_ = Recorder::pcCheck();
+        pcKnown_ = true;
+        updatePerf();
+        return;
+    }
+    updatePerf();
+    // Erster Start: Probe-Encodes dauern ein paar Sekunden - das Fenster soll dabei nicht hängen
+    QPointer<ConfigPages> self(this);
+    QThread* t = QThread::create([self] {
+        const Recorder::PcCheck pc = Recorder::pcCheck();
+        QMetaObject::invokeMethod(qApp, [self, pc] {
+            if (!self) return;
+            self->pc_ = pc;
+            self->pcKnown_ = true;
+            self->updatePerf();
+        });
+    });
+    connect(t, &QThread::finished, t, &QObject::deleteLater);
+    t->start();
+}
+
+void ConfigPages::updatePerf() {
+    if (!pcInfo_ || !weakBox_) return;
+    if (!pcKnown_) {
+        pcInfo_->setText(L("Checking this PC…"));
+        weakBox_->hide();
+        return;
+    }
+    const bool cpu = cfg_.encoderMode == "cpu" || pc_.hardware.isEmpty();
+    const QString enc = cpu ? "libx264" : pc_.hardware.first();
+    QString info = L("In use: %1").arg(cpu ? L("Processor") + " (x264)" : L("Graphics card (%1)").arg(Recorder::encoderName(enc)));
+    if (cfg_.encoderMode == "gpu" && pc_.hardware.isEmpty())
+        info = L("No graphics card encoder works on this PC. Recording uses the processor.");
+    pcInfo_->setText(info);
+    // Schwach gemessen an dem, was ohne Sparsam aufgenommen würde
+    Config normal = cfg_;
+    normal.performance = "normal";
+    const Config rec = normal.recordingConfig();
+    const QSize n = nativeSize(rec.monitor);
+    const bool weak = Recorder::weakFor(pc_, rec, n);
+    if (weak && autoEconomy_ && !perfTouched_ && !cfg_.economy()) {
+        perfTouched_ = true;  // nur einmal vorschlagen
+        cfg_.performance = "eco";
+        if (QAbstractButton* b = perfGroup_->button(1)) b->setChecked(true);
+        appLog("setup: this PC is weak for recording, Economy preselected");
+        updateRam();
+        emit changed();
+        return;
+    }
+    const QSize out = captureSize(rec, n);
+    weakHint_->setText(L("This PC has no working graphics card encoder and its processor is too slow for %1. Economy is recommended.")
+                           .arg(QString("%1p · %2 fps").arg(out.height()).arg(rec.fps)));
+    weakBox_->setVisible(weak && !cfg_.economy());
 }
 
 // Taste, die noch kein Knopf hat (für einen neuen Clip-Knopf)
@@ -847,6 +962,8 @@ QWidget* ConfigPages::buttonsPage() {
     v->addWidget(dupWarn_);
     v->addWidget(label(L("Tip: the key also works while you hold Shift, Ctrl or Alt (e.g. while running in a game)."), "muted"));
     v->addSpacing(8);
+    v->addWidget(perfCard());
+    v->addSpacing(8);
 
     previewTitle_ = label(QString(), "h2");
     v->addWidget(previewTitle_);
@@ -975,6 +1092,7 @@ SetupWizard::SetupWizard(const Config& c, QWidget* parent) : QDialog(parent) {
     setWindowIcon(cliplineIcon());
     resize(920, 680);
     pages_ = new ConfigPages(c, this);
+    pages_->setSuggestEconomy(true);  // schwacher PC: Sparsam gleich vorauswählen
     connect(pages_, &ConfigPages::lookChanged, this, [this] { applyLook(pages_->config()); go(step_); });
 
     auto* h = new QHBoxLayout(this);

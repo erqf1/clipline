@@ -71,7 +71,9 @@ run_case() {  # <name> <PATH-Zusatz oder leer> <muss-sich-anpassen 0/1>
         tail -n 5 "$log" 2>/dev/null | sed 's/^/     /'
         return
     fi
-    local len fps audio
+    local len fps audio video
+    video="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$clip")"
+    [ "$video" = video ] && pass "$name: Videostream vorhanden" || fail "$name: kein Videostream"
     len="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$clip" | cut -d. -f1)"
     fps="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames,duration -of csv=p=0 "$clip" |
         awk -F, '$2 > 0 { printf "%d", $2 / $1 }')"
