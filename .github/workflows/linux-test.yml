@@ -52,7 +52,7 @@ jobs:
           for f in "$RUNNER_TEMP"/cl/*.log; do echo "===== $f"; tail -n 30 "$f"; done
 
   weak:
-    # Schwacher PC nachgestellt: ein Kern (taskset), gedrosselt (cpulimit), kein Grafikkarten-Encoder, unruhiges Bild.
+    # Schwacher PC nachgestellt: ein Kern (taskset), niedrige Priorität + Last daneben, kein Grafikkarten-Encoder.
     # Clipline muss Sparsam empfehlen, Langsamkeit melden und in Sparsam einen brauchbaren Clip liefern.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -62,13 +62,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qt6-base-dev libx11-dev libgl1-mesa-dev cmake ninja-build ffmpeg dbus dbus-x11 xvfb \
-            python3-xlib cpulimit
+            python3-xlib
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
       - name: Weak PC test
-        run: bash tests/linux/weak.sh build/clipline "$RUNNER_TEMP/weak" 50
+        run: bash tests/linux/weak.sh build/clipline "$RUNNER_TEMP/weak"
       - name: Logs
         if: always()
         run: |

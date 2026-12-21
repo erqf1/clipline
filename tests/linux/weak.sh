@@ -1,14 +1,14 @@
 #!/bin/bash
 # Schwacher PC (integrierte Grafik, langsamer Prozessor) unter X11 nachgestellt: Clipline läuft auf EINEM Kern
-# (taskset) mit gedrosselter Rechenzeit (cpulimit), ohne Grafikkarten-Encoder, bei unruhigem Bild (noise.py).
+# (taskset) mit niedriger Priorität (nice), auf demselben Kern rechnen Last-Prozesse mit (wie ein Spiel), ohne
+# Grafikkarten-Encoder, bei unruhigem Bild (noise.py). (cpulimit hielt auf GitHub-Runnern ffmpeg dauerhaft an.)
 #  1. Normal (1080p, 60 fps): Clipline muss den PC als schwach erkennen, Sparsam empfehlen und melden, wenn die
 #     Aufnahme nicht hinterherkommt - nie still ruckelnde Clips.
 #  2. Sparsam: Clipline muss einen brauchbaren Clip liefern (Videostream, Länge, flüssig genug).
-# Aufruf: weak.sh <clipline-programm> <arbeitsordner> [cpu-prozent]
+# Aufruf: weak.sh <clipline-programm> <arbeitsordner>
 set -u
 BIN="$(realpath "$1")"
 OUT="$2"
-LIMIT="${3:-50}"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT/clips" "$OUT/home"
 export HOME="$OUT/home" XDG_RUNTIME_DIR="$OUT/xdg" XDG_SESSION_TYPE=x11 DISPLAY=:97
@@ -28,7 +28,12 @@ export QT_QPA_PLATFORM="offscreen:configfile=$OUT/screens.json"
 # Das "Spiel" läuft auf einem anderen Kern, nur Clipline (mit ffmpeg) ist gedrosselt
 taskset -c 1 python3 "$DIR/noise.py" 900 > "$OUT/noise.log" 2>&1 &
 NOISE=$!
-trap 'kill $NOISE $XVFB 2>/dev/null; pkill -f -- "$BIN --background" 2>/dev/null' EXIT
+HOGS=""
+hogs() {  # <anzahl>: Last auf Kern 0 (wie ein Spiel auf einem schwachen PC)
+    for _ in $(seq 1 "$1"); do taskset -c 0 sh -c 'while :; do :; done' & HOGS="$HOGS $!"; done
+}
+unhog() { [ -n "$HOGS" ] && kill $HOGS 2>/dev/null; HOGS=""; }
+trap 'unhog; kill $NOISE $XVFB 2>/dev/null; pkill -f -- "$BIN --background" 2>/dev/null' EXIT
 
 config() {  # <performance> <height> <fps>
     mkdir -p "$(dirname "$CONF")"
@@ -50,23 +55,30 @@ performance=$1
 encoderMode=cpu
 EOF
 }
-start() {  # <name> <prozent>: Clipline wie auf einem schwachen PC, ein Kern, davon nur <prozent> %
-    taskset -c 0 cpulimit -q -m -f -l "$2" -- dbus-run-session -- "$BIN" --background > "$OUT/stdout-$1.txt" 2>&1 &
+start() {  # <name> <nice> <last-prozesse>: Clipline auf Kern 0, niedrige Priorität, daneben Last
+    hogs "$3"
+    taskset -c 0 nice -n "$2" dbus-run-session -- "$BIN" --background > "$OUT/stdout-$1.txt" 2>&1 &
     CL=$!
+    # Die Aufnahme muss anlaufen (beim ersten Start misst Clipline den PC: auf einem lahmen Kern bis zu 2 Minuten)
+    for _ in $(seq 1 90); do grep -q "record: start" "$LOG" 2>/dev/null && return 0; sleep 2; done
+    echo "WARN $1: recording did not start within 3 minutes"
+    ps -eo pid,ppid,stat,pcpu,etime,args | grep -E "clipline|ffmpeg" | grep -v grep | head
 }
-stop() { pkill -f -- "$BIN --background"; kill "$CL" 2>/dev/null; wait "$CL" 2>/dev/null; sleep 1; }
+stop() {
+    pkill -f -- "$BIN --background"; kill "$CL" 2>/dev/null; wait "$CL" 2>/dev/null; unhog; sleep 1
+    tail -n 5 "$OUT/stdout-$1.txt" 2>/dev/null | sed 's/^/     stdout: /'
+}
 
-SLOW=$((LIMIT / 4))
-echo "== 1: normal (1080p, 60 fps) on one throttled core ($SLOW %)"
+echo "== 1: normal (1080p, 60 fps) on one busy core (nice 15, two other processes)"
 config normal 0 60
-start normal "$SLOW"
+start normal 15 2
 # Empfehlung nach ~20 s; "kommt nicht hinterher": nach zwei langsamen Messungen erst selbst auf ultrafast, reicht
 # das nicht, eine Meldung. Bis zu 3 Minuten warten.
 for _ in $(seq 1 90); do
     grep -q "pc: weak" "$LOG" 2>/dev/null && grep -q "notice: .*can't keep up" "$LOG" && break
     sleep 2
 done
-stop
+stop normal
 cp "$LOG" "$OUT/normal.log"
 grep -E "encoders:|record: [0-9.]+ fps|can't keep up|ultrafast|pc: weak|notice:" "$OUT/normal.log" | head -20 | sed 's/^/     /'
 if grep -q "pc: weak .*economy recommended" "$OUT/normal.log" && grep -q "notice: .*Economy is recommended" "$OUT/normal.log"; then
@@ -89,17 +101,17 @@ else
     echo "INFO normal recording kept up on this runner"
 fi
 
-echo "== 2: Economy on the same throttled core"
+echo "== 2: Economy on one busy core (nice 5, one other process)"
 rm -f "$OUT"/clips/*.mp4
 : > "$LOG"
 config eco 0 60
-start eco "$LIMIT"
-sleep 30
+start eco 5 1
+sleep 25
 (cd / && "$BIN" --save)
 clip=""
 for _ in $(seq 1 60); do clip="$(ls -t "$OUT"/clips/*.mp4 2>/dev/null | head -1)"; [ -n "$clip" ] && break; sleep 0.5; done
 sleep 2
-stop
+stop eco
 cp "$LOG" "$OUT/eco.log"
 grep -E "record: start|record: [0-9.]+ fps|can't keep up|save:" "$OUT/eco.log" | head -12 | sed 's/^/     /'
 if [ -z "$clip" ]; then
@@ -126,9 +138,9 @@ for perf in normal eco; do
     echo "== 3: recording reports too few frames ($perf)"
     : > "$LOG"
     config "$perf" 720 30
-    CLIPLINE_TESTSLOW=1 start "slow-$perf" 400
+    CLIPLINE_TESTSLOW=1 start "slow-$perf" 0 0
     for _ in $(seq 1 45); do grep -q "notice: .*\(can't keep up\|only reaches\)" "$LOG" 2>/dev/null && break; sleep 2; done
-    stop
+    stop "slow-$perf"
     cp "$LOG" "$OUT/slow-$perf.log"
     grep -E "TOO SLOW|ultrafast|can't keep up|notice:" "$OUT/slow-$perf.log" | head -6 | sed 's/^/     /'
     if [ "$perf" = normal ]; then
