@@ -12,6 +12,9 @@ OUT="$2"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT/clips" "$OUT/home"
 export HOME="$OUT/home" XDG_RUNTIME_DIR="$OUT/xdg" XDG_SESSION_TYPE=x11 DISPLAY=:97
+# GitHub-Runner setzen XDG_CONFIG_HOME: ohne das läse Clipline nicht die Test-Einstellungen, sondern zeigte
+# (unsichtbar) die Ersteinrichtung und wartete dort
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 LOG="$HOME/.local/share/WSoftware/Clipline/clipline.log"
 CONF="$HOME/.config/WSoftware/Clipline.conf"
@@ -62,6 +65,7 @@ start() {  # <name> <nice> <last-prozesse>: Clipline auf Kern 0, niedrige Priori
     # Die Aufnahme muss anlaufen (beim ersten Start misst Clipline den PC: auf einem lahmen Kern bis zu 2 Minuten)
     for _ in $(seq 1 90); do grep -q "record: start" "$LOG" 2>/dev/null && return 0; sleep 2; done
     echo "WARN $1: recording did not start within 3 minutes"
+    grep -q "propagateSizeHints" "$OUT/stdout-$1.txt" 2>/dev/null && echo "WARN $1: a window is open (first-run setup? settings not found)"
     ps -eo pid,ppid,stat,pcpu,etime,args | grep -E "clipline|ffmpeg" | grep -v grep | head
 }
 stop() {
