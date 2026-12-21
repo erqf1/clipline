@@ -5,7 +5,7 @@ name: Linux test
 on:
   push:
     branches: ['**']
-    paths: ['src/**', 'tests/**', 'tools/siteshots.sh', 'CMakeLists.txt', '.github/workflows/linux-test.yml']
+    paths: ['src/**', 'tests/**', 'tools/siteshots.sh', 'tools/selftest.sh', 'CMakeLists.txt', '.github/workflows/linux-test.yml']
   workflow_dispatch:
 
 jobs:
@@ -43,10 +43,57 @@ jobs:
         env:
           CL_BUILD: ${{ matrix.build }}
         continue-on-error: ${{ matrix.build != 'current' }}
+      - name: Selftest (real clip, simulated future ffmpeg that rejects options)
+        if: matrix.session == 'x11' && matrix.build == 'current'
+        run: bash tools/selftest.sh build/clipline
       - name: Logs
         if: always()
         run: |
           for f in "$RUNNER_TEMP"/cl/*.log; do echo "===== $f"; tail -n 30 "$f"; done
+
+  weak:
+    # Schwacher PC nachgestellt: ein Kern (taskset), niedrige Priorität + Last daneben, kein Grafikkarten-Encoder.
+    # Clipline muss Sparsam empfehlen, Langsamkeit melden und in Sparsam einen brauchbaren Clip liefern.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev libx11-dev libgl1-mesa-dev cmake ninja-build ffmpeg dbus dbus-x11 xvfb \
+            python3-xlib
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Weak PC test
+        run: bash tests/linux/weak.sh build/clipline "$RUNNER_TEMP/weak"
+      - name: Logs
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/weak/*.log; do echo "===== $f"; tail -n 40 "$f"; done
+
+  arch-ffmpeg:
+    # Neuestes ffmpeg (Arch, ffmpeg 9): echter Clip unter X11 mit Systemton über PipeWire, per ffprobe geprüft
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 25
+    steps:
+      - name: Dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git cmake ninja qt6-base libx11 ffmpeg dbus xorg-server-xvfb \
+            xorg-xsetroot pipewire pipewire-pulse wireplumber libpulse
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Record with ffmpeg 9 (X11, sound)
+        run: |
+          useradd -m tester
+          chmod -R a+rX "$GITHUB_WORKSPACE"
+          su tester -c "bash '$GITHUB_WORKSPACE/tests/linux/arch-record.sh' '$GITHUB_WORKSPACE/build/clipline' /tmp/rec"
 
   siteshots:
     # Website-Bilder unsichtbar (offscreen) erzeugen: prüft, dass alle Fenster ohne Bildschirm aufgehen

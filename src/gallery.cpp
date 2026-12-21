@@ -1,5 +1,7 @@
 #include "gallery.h"
 
+#include <cmath>
+
 #include <QCloseEvent>
 #include <algorithm>
 #include <QCryptographicHash>
@@ -360,6 +362,10 @@ void GalleryWindow::updateStatus() {
     } else if (!r.running() && !Controller::noRecord) {
         dot = "#f5b400";
         text = L("Starting…");
+    } else if (r.tooSlow() && !Controller::noRecord) {
+        // Aufnahme kommt nicht hinterher: sichtbar machen statt still ruckelnde Clips
+        dot = "#f5b400";
+        text = L("Too slow: %1 of %2 fps").arg(int(std::lround(r.measuredFps()))).arg(r.targetFps()) + " · " + key;
     } else {
         dot = "#ff2d55";
         text = L("Recording") + " · " + L("last %1").arg(fmtDuration(ctl_->config().clipSeconds)) + " · " + key;

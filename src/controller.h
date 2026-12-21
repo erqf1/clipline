@@ -51,6 +51,7 @@ private:
     void command(const QByteArray& cmd);
     void notify(const QString& title, const QString& text, QSystemTrayIcon::MessageIcon icon, int ms);
     void hotkeyHint(const QString& text);
+    void suggestEconomy();  // schwacher PC: einmal "Sparsam" empfehlen
 
     // Eine Aufnahme pro Bildschirm, den ein Clip-Knopf braucht (Knopf 1 zuerst)
     void syncRecorders();

@@ -19,6 +19,7 @@ mkdir dist\Clipline
 copy /y build\Clipline.exe dist\Clipline\ >nul
 copy /y build\ffmpeg.exe dist\Clipline\ >nul
 copy /y LICENSE dist\Clipline\ >nul 2>nul
+copy /y NOTICE dist\Clipline\ >nul 2>nul
 copy /y README.md dist\Clipline\ >nul 2>nul
 powershell -NoProfile -Command "Compress-Archive -Path dist\Clipline -DestinationPath dist\Clipline-windows-x64.zip -Force"
 echo Fertig: build\Clipline.exe und dist\Clipline-windows-x64.zip

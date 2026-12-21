@@ -132,6 +132,28 @@ Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cf
     applyConfig(cfg_, true);
     if (!quiet) tray_.show();
     refreshTray();
+    // Schwacher PC (keine Grafikkarte kodiert, Prozessor zu langsam): einmal Sparsam vorschlagen
+    if (!quiet && !noRecord) QTimer::singleShot(20000, this, &Controller::suggestEconomy);
+}
+
+void Controller::suggestEconomy() {
+    if (cfg_.economy() || !Recorder::pcCheckCached()) return;
+    const Recorder::PcCheck pc = Recorder::pcCheck();
+    const Config rec = effective().recordingConfig();
+    QSize native = findMonitor(rec.monitor).rect.size();
+    if (native.isEmpty()) native = QSize(1920, 1080);
+    if (!Recorder::weakFor(pc, rec, native)) return;
+    const QSize out = captureSize(rec, native);
+    appLog(QString("pc: weak for %1x%2 @ %3 fps (no graphics card encoder, x264 about %4 fps at 1080p, %5 threads), "
+                   "economy recommended").arg(out.width()).arg(out.height()).arg(rec.fps).arg(pc.cpuFps, 0, 'f', 0).arg(pc.threads));
+    QSettings s;
+    if (s.value("pc/economySuggested").toBool()) return;  // nur einmal als Meldung, danach steht es in den Einstellungen
+    s.setValue("pc/economySuggested", true);
+    notify("Clipline",
+           L("This PC has no working graphics card encoder and its processor is too slow for %1. Economy is recommended.")
+                   .arg(QString("%1p · %2 fps").arg(out.height()).arg(rec.fps)) +
+               " (" + L("Settings") + ", " + L("Clip keys") + ")",
+           QSystemTrayIcon::Warning, 12000);
 }
 
 Controller::~Controller() {

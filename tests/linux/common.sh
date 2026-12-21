@@ -51,6 +51,20 @@ check_fps() {
     local fps; fps=$(last_fps)
     if [ "${fps:-0}" -ge "$2" ]; then echo "PASS $1 (${fps} fps)"; else echo "FAIL $1 (${fps:-0} fps)"; FAILS=$((FAILS + 1)); fi
 }
+# check_playable <name>: Der neueste Clip ist eine echte, abspielbare Datei - Videostream vorhanden, Dauer > 0 und
+# fehlerfrei dekodierbar (ffprobe/ffmpeg)
+check_playable() {
+    local f v d
+    f="$(ls -t "$OUT"/clips/*.mp4 2>/dev/null | head -1)"
+    v="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$f" 2>/dev/null)"
+    d="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null)"
+    if [ "$v" = video ] && awk -v d="${d:-0}" 'BEGIN { exit !(d > 0) }' && ffmpeg -v error -i "$f" -f null - > /dev/null 2> "$OUT/decode.err" &&
+        [ ! -s "$OUT/decode.err" ]; then
+        echo "PASS $1 (video stream, ${d} s, decodes cleanly)"
+    else
+        echo "FAIL $1 (stream='${v}', duration='${d}')"; head -3 "$OUT/decode.err" 2>/dev/null; FAILS=$((FAILS + 1))
+    fi
+}
 # check <name> <erwartete Anzahl> [<Mindestlänge>]
 check() {
     if wait_clips "$2"; then

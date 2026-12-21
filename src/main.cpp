@@ -122,7 +122,19 @@ static int selfTest(QApplication& app, const QString& dir, int secs, const QStri
     setLanguage(cfg.language);
     applyLook(cfg);
     say("ffmpeg: " + ffmpegPath());
-    say("encoder: " + Recorder::detectEncoder(true));
+    {
+        // Encoder-Probe und Prozessor-Messung (CLIPLINE_TESTENCODER erzwingt Automatisch/Grafikkarte/Prozessor)
+        const Recorder::PcCheck pc = Recorder::pcCheck(true);
+        cfg.encoderMode = qEnvironmentVariable("CLIPLINE_TESTENCODER", "auto");
+        cfg.performance = qEnvironmentVariableIsSet("CLIPLINE_TESTECO") ? "eco" : "normal";
+        say("encoder: " + Recorder::encoderChain(cfg.encoderMode).value(0));
+        say(QString("pc: hardware=%1 cpu=%2fps threads=%3").arg(pc.hardware.join(",")).arg(pc.cpuFps, 0, 'f', 0).arg(pc.threads));
+        Config normal = cfg;
+        normal.performance = "normal";
+        const Config rec = normal.recordingConfig();
+        const Monitor m = findMonitor(rec.monitor);
+        say(QString("pc weak: %1").arg(Recorder::weakFor(pc, rec, m.rect.isEmpty() ? QSize(1920, 1080) : m.rect.size()) ? "yes" : "no"));
+    }
     for (const Monitor& m : listMonitors())
         say(QString("monitor %1 dda=%2 rect=%3,%4 %5x%6").arg(m.name).arg(m.ddaIndex).arg(m.rect.x()).arg(m.rect.y())
                 .arg(m.rect.width()).arg(m.rect.height()));

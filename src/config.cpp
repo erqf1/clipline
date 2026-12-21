@@ -44,6 +44,9 @@ Config Config::load() {
     c.language = s.value("language", c.language).toString();
     c.waylandToken = s.value("waylandToken").toString();
     c.firstRunDone = s.value("firstRunDone", false).toBool();
+    c.performance = s.value("performance", c.performance).toString() == "eco" ? "eco" : "normal";
+    c.encoderMode = s.value("encoderMode", c.encoderMode).toString();
+    if (c.encoderMode != "gpu" && c.encoderMode != "cpu") c.encoderMode = "auto";
     const int n = s.beginReadArray("buttons");
     for (int i = 0; i < n; ++i) {
         s.setArrayIndex(i);
@@ -64,7 +67,18 @@ ClipButton Config::mainButton() const { return {hotkey, clipSeconds, height, fps
 
 QList<ClipButton> Config::allButtons() const { return QList<ClipButton>{mainButton()} + extraButtons; }
 
-Config Config::withButton(const ClipButton& b) const {
+// Sparsam: höchstens 720p (kleinere Bildschirme bleiben nativ), höchstens 30 fps, Qualität "klein"
+ClipButton Config::effective(const ClipButton& b) const {
+    if (!economy()) return b;
+    ClipButton e = b;
+    if (e.height <= 0 || e.height > 720) e.height = 720;
+    e.fps = std::min(e.fps, 30);
+    e.quality = 0;
+    return e;
+}
+
+Config Config::withButton(const ClipButton& in) const {
+    const ClipButton b = effective(in);
     Config c = *this;
     c.clipSeconds = b.seconds;
     c.height = b.height;
@@ -93,7 +107,7 @@ Config Config::recordingConfig(const QString& mon) const {
     bool first = true;
     for (int i = 0; i < allButtons().size(); ++i) {
         if (buttonMonitor(i) != mon) continue;
-        const ClipButton b = allButtons()[i];
+        const ClipButton b = effective(allButtons()[i]);
         if (first) {
             c.clipSeconds = b.seconds;
             c.height = b.height;
@@ -140,6 +154,8 @@ void Config::save() const {
     s.setValue("language", language);
     s.setValue("waylandToken", waylandToken);
     s.setValue("firstRunDone", firstRunDone);
+    s.setValue("performance", performance);
+    s.setValue("encoderMode", encoderMode);
     s.remove("buttons");
     s.beginWriteArray("buttons", int(extraButtons.size()));
     for (int i = 0; i < extraButtons.size(); ++i) {
