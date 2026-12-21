@@ -90,7 +90,9 @@ run_case() {  # <name> <PATH-Zusatz oder leer> <muss-sich-anpassen 0/1>
             fail "$name: keine Anpassung im Log"
     fi
     echo "     Encoder: $(grep -m1 '^encoder:' "$dir/out/selftest.txt" | cut -d' ' -f2), ffmpeg: $("$REAL_FFMPEG" -version | head -1 | cut -d' ' -f3)"
-    grep -E "record: (start|[0-9.]+ fps)|rejects|no input option" "$log" 2>/dev/null | tail -n 4 | cut -c25- | sed 's/^/     /'
+    grep -E "record: (start|[0-9.]+ fps)|rejects|no input option|without sound|save: clip button" "$log" 2>/dev/null | tail -n 5 | cut -c25- | sed 's/^/     /'
+    # Bild und Ton im Clip: Startzeiten (gleich = synchron)
+    echo "     streams: $(ffprobe -v error -show_entries stream=codec_type,start_time -of csv=p=0 "$clip" | tr '\n' ' ')"
     return 0
 }
 

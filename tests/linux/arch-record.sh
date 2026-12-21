@@ -21,7 +21,11 @@ wireplumber > "$OUT/wireplumber.log" 2>&1 &
 pipewire-pulse > "$OUT/pipewire-pulse.log" 2>&1 &
 sleep 3
 # Ohne Soundkarte: eine Null-Senke als Standardausgabe, ihr Monitor ist der "Systemton"
-pactl load-module module-null-sink sink_name=clipline_test > /dev/null && pactl set-default-sink clipline_test
+pactl load-module module-null-sink sink_name=clipline_test > /dev/null
+for _ in $(seq 1 20); do  # WirePlumber braucht etwas, bis es eine Standardausgabe annimmt
+    pactl set-default-sink clipline_test 2> /dev/null && pactl info | grep -q "Default Sink: clipline_test" && break
+    sleep 0.5
+done
 pactl info | grep -E "Server Name|Default Sink" || echo "WARN no PulseAudio server - checking without sound"
 # Wie auf einem echten PC läuft Ton (Stille) durch die Senke, sonst liefert ihr Monitor nur stoßweise Daten
 paplay --raw --rate=48000 --channels=2 --format=s16le /dev/zero > /dev/null 2>&1 &

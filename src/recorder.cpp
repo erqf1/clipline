@@ -556,7 +556,16 @@ QStringList Recorder::buildArgs(bool withAudio) {
     // Puffer nicht zusammen, der Versatz war bei jedem Start anders, und ffmpeg drosselte das Bild bis auf wenige
     // Bilder pro Sekunde, um die "vorauslaufende" Spur zu bremsen. Jetzt: gemeinsamer Nullpunkt (Start - 2 s, damit
     // nichts negativ wird) für alle Eingänge.
-    const QString clock = QString::number(QDateTime::currentMSecsSinceEpoch() / 1000.0 - 2.0, 'f', 3);
+    const double clockSecs = QDateTime::currentMSecsSinceEpoch() / 1000.0 - 2.0;
+    const QString clock = QString::number(clockSecs, 'f', 3);
+    // ffmpeg 7+ (Scheduler) hält einen Eingang an, dessen Strom mehr als 0,1 s vor dem langsamsten liegt, und puffert
+    // ab ffmpeg 9 nur noch 2 Pakete je Eingang. Der Ton von PulseAudio/PipeWire kommt in 50-ms-Stücken und damit
+    // immer etwas später an als das Bild - ffmpeg bremste das Bild dann auf ~25 statt 60 fps. Deshalb tragen die
+    // Ton-Eingänge Zeitstempel, die um kAudioLead vorgezogen sind; nach dem Kodieren schiebt der Bitstream-Filter
+    // setts sie wieder zurück (der läuft erst nach dem Scheduler). Im Puffer passen Bild und Ton also wie vorher.
+    constexpr double kAudioLead = 0.3;
+    const QString aclock = QString::number(clockSecs - kAudioLead, 'f', 3);
+    bool pulseAudio = false;
     a << "-copyts";
     if (wayland_ && wayland_->isOpen()) {
         // Wayland: Rohbilder (NV12, schon in Zielgröße) kommen von GStreamer über stdin
@@ -577,14 +586,16 @@ QStringList Recorder::buildArgs(bool withAudio) {
     }
     // PulseAudio/PipeWire: Zeitstempel = Systemuhr minus Verzögerung des Tons
     if (withAudio && cfg_.systemAudio) {
-        a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + clock
+        a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + aclock
           << "-i" << "@DEFAULT_MONITOR@";
         ++audioInputs;
+        pulseAudio = true;
     }
     if (withAudio && !cfg_.mic.isEmpty()) {
-        a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + clock
+        a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + aclock
           << "-i" << cfg_.mic;
         micInput = ++audioInputs;
+        pulseAudio = true;
     }
     // Ton lückenlos an seinen Zeitstempeln halten: Aussetzer (Ton-Server übergelaufen, Standby) mit Stille füllen,
     // Überlappungen kürzen - sonst verschiebt sich der Ton gegen das Bild. Beide Tonquellen beginnen beim selben
@@ -636,6 +647,9 @@ QStringList Recorder::buildArgs(bool withAudio) {
     a << "-g" << gop << "-force_key_frames" << "expr:gte(t,n_forced*1)" << "-flags" << "+global_header" << "-bsf:v"
       << "dump_extra=freq=all";
     if (!amap.isEmpty()) a << "-c:a" << "aac" << "-b:a" << "160k" << "-ar" << "48000" << "-ac" << "2";
+#if defined(Q_OS_LINUX)
+    if (!amap.isEmpty() && pulseAudio) a << "-bsf:a" << QString("setts=ts=TS-%1/TB").arg(kAudioLead);
+#endif
     a << "-f" << "mpegts" << "-muxdelay" << "0" << "pipe:1";
     return a;
 }
@@ -798,8 +812,21 @@ void Recorder::checkStall() {
     if (now - (hadVideo ? lastVideo_ : launchedAt_) < (hadVideo ? kStallMs : kFirstFrameMs)) return;
     ++stallRestarts_;
     appLog(QString("record: no picture for %1 s, restarting").arg((now - (hadVideo ? lastVideo_ : launchedAt_)) / 1000));
-    // ffmpeg läuft, aber es kam nach zwei Starts noch nie ein Bild: einfachere Aufnahmeart probieren
-    if (!hadVideo && ++noFrameStarts_ >= 2 && fallBack(QString::fromUtf8(errTail_))) noFrameStarts_ = 0;
+    // ffmpeg läuft, aber es kam nach zwei Starts noch nie ein Bild
+    if (!hadVideo && ++noFrameStarts_ >= 2) {
+#if !defined(Q_OS_WIN)
+        // Linux/macOS: Liefert die Tonquelle nichts (z. B. PipeWire ohne aktive Ausgabe), wartet ffmpeg auf den Ton
+        // und schreibt auch kein Bild. Dann ohne Ton weiter, bevor an der Bildaufnahme gedreht wird. (Unter Windows
+        // liefert der eigene Ton-Mischer bei fehlenden Geräten Stille.)
+        if (audioOk_ && (cfg_.systemAudio || !cfg_.mic.isEmpty())) {
+            audioOk_ = false;
+            noFrameStarts_ = 0;
+            appLog("record: no picture while the sound source delivers nothing, recording without sound");
+            emit warning(L("The audio device could not be opened. Recording continues without sound."));
+        } else
+#endif
+        if (fallBack(QString::fromUtf8(errTail_))) noFrameStarts_ = 0;
+    }
     launch();
 }
 
