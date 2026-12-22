@@ -164,6 +164,9 @@ Controller::~Controller() {
         rec->disconnect(this);
     }
     hotkey_.disconnect(this);
+    // Aufnahme beenden, angefangenen Clip noch fertig schreiben
+    recs_.clear();
+    if (!waitForWorkers(20000)) appLog("quit: background work did not finish in time");
 }
 
 Config Controller::effective() const {

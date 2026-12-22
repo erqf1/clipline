@@ -5,10 +5,11 @@ nachgesehen, wie weit Blitz und Piep auseinanderliegen.
   avsync.py check <clip> [max-versatz-ms]        messen; Rückgabe 1, wenn der Versatz zu groß ist
   avsync.py check --raw <clip>                   wie ein Programm, das die Startzeiten der Spuren ignoriert (Editoren)
 """
-import random, re, subprocess, sys, time
+import os, random, re, subprocess, sys, tempfile, threading, time
 import numpy as np
 
 RATE = 48000
+LAGFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()), "avsync-lag")
 
 
 def play(secs):
@@ -22,11 +23,36 @@ def play(secs):
     black = win.create_gc(foreground=s.black_pixel)
     gray = win.create_gc(foreground=0x202020)
     d.sync()
-    p = subprocess.Popen(["pacat", "--raw", "--rate=48000", "--channels=2", "--format=s16le", "--latency-msec=20"], stdin=subprocess.PIPE)
+    p = subprocess.Popen(["pacat", "--raw", "--rate=48000", "--channels=2", "--format=s16le", "--latency-msec=20", "--process-time-msec=5"], stdin=subprocess.PIPE)
     n = RATE // 100  # 10-ms-Stücke
     tone = (np.sin(np.arange(n * 20) * 2 * np.pi * 1000 / RATE) * 20000).astype(np.int16)
     tone = np.repeat(tone[:, None], 2, axis=1)
     quiet = np.zeros((n, 2), np.int16).tobytes()
+    # pacat braucht zum Verbinden etwas; liefe die Zeit schon, schöbe es diesen Rückstand dauerhaft vor sich her
+    for _ in range(3):
+        p.stdin.write(quiet)
+    p.stdin.flush()
+    time.sleep(1.5)
+    # Eichung: selbst mithören, wann ein Piep wirklich aus der Tonausgabe kommt (Eigenverzögerung des Prüfstands)
+    heard = []
+    rec = subprocess.Popen(["parec", "-d", "@DEFAULT_MONITOR@", "--raw", "--rate=48000", "--channels=2", "--format=s16le", "--latency-msec=5"],
+                           stdout=subprocess.PIPE)
+
+    def listen():
+        last = 0
+        while True:
+            b = rec.stdout.read1(65536)
+            if not b:
+                return
+            now = time.time()
+            x = np.abs(np.frombuffer(b[:len(b) // 4 * 4], np.int16).astype(int))[::2]
+            loud = np.flatnonzero(x > 2000)
+            if len(loud) and now - last > 0.3:
+                heard.append(now - (len(x) - loud[0]) / RATE)
+            if len(loud):
+                last = now
+    threading.Thread(target=listen, daemon=True).start()
+    shown = []
     t0 = time.time()
     # Unregelmäßige Abstände, damit jeder Blitz eindeutig zu einem Piep gehört
     rng = random.Random(1)
@@ -39,7 +65,8 @@ def play(secs):
         if i in events:
             lit = i
             win.fill_rectangle(white, 0, 0, s.width_in_pixels, s.height_in_pixels)
-            d.flush()
+            d.sync()
+            shown.append(time.time())
         elif lit >= 0 and i == lit + 20:
             lit = -1
             win.fill_rectangle(black, 0, 0, s.width_in_pixels, s.height_in_pixels)
@@ -50,6 +77,17 @@ def play(secs):
             d.flush()
         p.stdin.write(tone[(i - lit) * n:(i - lit + 1) * n].tobytes() if lit >= 0 else quiet)
         p.stdin.flush()
+        if i % 300 == 299 and len(shown) > 2:
+            lag = [min((h - f for h in heard if h >= f - 0.05), default=None) for f in shown[-20:-1]]
+            lag = [x for x in lag if x is not None and x < 0.6]
+            if lag:
+                # Das Mithören hat selbst eine Latenz, die der Tonserver kennt
+                info = subprocess.run(["pactl", "list", "source-outputs"], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout
+                own = [b for b in info.split("Source Output #") if "parec" in b]
+                us = sum(int(x) for x in re.findall(r"(?:Buffer|Source) Latency: (\d+) usec", own[0])) if own else 0
+                lag = [x - us / 1e6 for x in lag]
+                with open(LAGFILE, "w") as f:
+                    f.write(str(float(np.median(lag))))
         left = t0 + (i + 1) / 100 - time.time()
         if left > 0:
             time.sleep(left)
@@ -89,12 +127,15 @@ def check(clip, limit, raw):
     if len(diffs) < 3:
         print(f"FAIL avsync: only {len(diffs)} pairs ({len(flashes)} flashes, {len(beeps)} beeps)")
         return 1
-    diffs = np.array(diffs)
+    own = float(open(LAGFILE).read()) * 1000 if os.path.exists(LAGFILE) else 0  # so spät kommt der Piep schon aus dem Prüfstand
+    diffs = np.array(diffs) - own
+    if os.environ.get("AVSYNC_DEBUG"):
+        print("     pairs (ms):", " ".join(f"{d:+.0f}" for d in diffs))
     worst, med = float(np.abs(diffs).max()), float(np.median(diffs))
     ok = worst <= limit
     fps = k / (pts[k - 1] - pts[0]) if k > 1 else 0
     print(f"{'PASS' if ok else 'FAIL'} avsync{' (start times ignored)' if raw else ''}: sound {med:+.0f} ms after picture (median), worst {worst:.0f} ms, "
-          f"spread {np.ptp(diffs):.0f} ms, {len(diffs)} pairs, {fps:.0f} fps, start video {starts.get('video', 0):.3f} audio {starts.get('audio', 0):.3f}")
+          f"spread {np.ptp(diffs):.0f} ms, {len(diffs)} pairs, {fps:.0f} fps, test rig {own:.0f} ms, start video {starts.get('video', 0):.3f} audio {starts.get('audio', 0):.3f}")
     return 0 if ok else 1
 
 

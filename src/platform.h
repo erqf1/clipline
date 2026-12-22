@@ -97,7 +97,9 @@ public:
     static QString ffmpegFormat() { return "f32le"; }
     static int rate() { return 48000; }
     static int channels() { return 2; }
-    void start();
+    // Nullpunkt der Ton-Zeitachse = jetzt. Kommt ffmpeg erst später dazu (langsamer PC), beginnt der Ton mit Stille bis
+    // dahin - so weiß die Aufnahme genau, zu welchem Zeitpunkt jedes Sample gehört. Rückgabe: Systemzeit in Sekunden.
+    double start();
     void stop();
 
 private:

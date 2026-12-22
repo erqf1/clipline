@@ -32,6 +32,9 @@ set(CLIPLINE_SOURCES
     src/look.h src/look.cpp
     src/platform.h src/platform_common.cpp
     src/recorder.h src/recorder.cpp
+    src/recproc.h src/recproc.cpp
+    src/clipjob.h src/clipjob.cpp
+    src/avtimeline.h
     src/setup.h src/setup.cpp
     src/gallery.h src/gallery.cpp
     src/controller.h src/controller.cpp

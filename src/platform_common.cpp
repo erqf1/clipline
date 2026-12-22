@@ -136,7 +136,7 @@ SystemAudioPipe::~SystemAudioPipe() = default;
 bool SystemAudioPipe::prepare(bool, const QString&, const MicTuning&) { return false; }
 void SystemAudioPipe::setTuning(const MicTuning&) {}
 QString SystemAudioPipe::pipePath() const { return QString(); }
-void SystemAudioPipe::start() {}
+double SystemAudioPipe::start() { return 0; }
 void SystemAudioPipe::stop() {}
 
 struct MicLevelMeter::Impl {};

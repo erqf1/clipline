@@ -1,19 +1,24 @@
 #pragma once
 #include <QElapsedTimer>
+#include <QMap>
 #include <QObject>
-#include <QProcess>
-#include <QTemporaryFile>
+#include <QPointer>
+#include <QSet>
 #include <QTimer>
 #include <deque>
 #include <functional>
 #include <memory>
 #include "config.h"
+#include "clipjob.h"
 #include "platform.h"
+#include "recproc.h"
 
 class WaylandCapture;
 
 // Nimmt dauerhaft per ffmpeg auf und hält die letzten Sekunden als MPEG-TS im Arbeitsspeicher.
 // Beim Speichern wird der Pufferausschnitt ohne Neukodierung in eine MP4 umgepackt.
+// Zeit: Bild und Ton tragen Zeitstempel EINER Uhr (Sekunden seit clockBase_). Der Nullpunkt bleibt über Neustarts der
+// Aufnahme gleich, deshalb passt auch ein Puffer aus mehreren Aufnahme-Abschnitten zusammen.
 class Recorder : public QObject {
     Q_OBJECT
 public:
@@ -26,7 +31,7 @@ public:
     void start();
     void stop();
     bool wanted() const { return wanted_; }
-    bool running() const { return proc_ && proc_->state() == QProcess::Running && gotData_; }
+    bool running() const { return proc_ && proc_->running() && gotData_; }
     double bufferedSeconds() const;
     qint64 bufferedBytes() const { return total_ - (chunks_.empty() ? total_ : chunks_.front().off); }
     QString encoder() const { return encoder_; }
@@ -41,6 +46,7 @@ public:
     struct PcCheck {
         QStringList hardware;  // z. B. {"h264_qsv", "h264_mf"}
         double cpuFps = 0;     // x264 "superfast", 1920x1080
+        QMap<QString, int> gpu;  // Windows: wie viel je Encoder auf der Grafikkarte bleiben kann (siehe gpuMode_)
         int threads = 0;       // logische Prozessorkerne
     };
     static PcCheck pcCheck(bool forceRecheck = false);
@@ -68,6 +74,14 @@ signals:
     void waylandTokenChanged(const QString& token);  // Linux/Wayland: gemerkte Bildschirmfreigabe
 
 private:
+    struct Segment {      // Abschnitt aus einem ffmpeg-Lauf
+        qint64 off;       // erstes Byte
+        QString format;   // gleiches Format = Abschnitte lassen sich ohne Umrechnen verbinden
+        QByteArray psi;   // PAT + PMT dieses Laufs (stehen vor jedem Ausschnitt, der daraus beginnt)
+    };
+    struct Key {          // Keyframe: nur hier kann ein Clip anfangen
+        qint64 off, pts;
+    };
     struct Chunk {
         qint64 t;    // Ankunftszeit in ms
         qint64 off;  // Byte-Position im Stream
@@ -75,13 +89,16 @@ private:
     };
     QStringList buildArgs(bool withAudio);
     void launch();
-    void onOutput();
-    void onFinished();
+    void onOutput(const QByteArray& data, qint64 now);
+    void onFinished(int code);
     void scanVideo(const QByteArray& data, qint64 now);
     void checkStall();
-    void runFfmpeg(const QStringList& args, std::function<void(bool ok, const QByteArray& out, const QString& err)> done);
-    void verifyClip(const QString& out, int secs, bool wantAudio);
-    void copyClip(QTemporaryFile* tmp, const QString& out, int secs, bool wantAudio);
+    void dropBuffer();
+    void trimBuffer(qint64 now);
+    void relaunch();  // neue Einstellungen übernehmen, der Puffer bleibt
+    void doSave(const ClipButton& button, qint64 pressPts);
+    QString streamFormat() const;
+    qint64 ptsNow() const;  // Jetzt auf der Zeitachse der Aufnahme (90 kHz, 33 Bit)
     bool captureChanged(const Config& a, const Config& b) const;
     bool fallBack(const QString& err);
     bool adaptToFfmpeg(const QString& err);  // neues ffmpeg lehnt eine Option/einen Filter ab -> ohne weiter
@@ -95,14 +112,18 @@ private:
     QStringList chain_;        // Encoder, die noch probiert werden können (encoder_ zuerst)
     bool x264Fast_ = false;    // libx264 kam nicht hinterher: "ultrafast" bis zum Beenden
     double measuredFps_ = 0;
-    QProcess* proc_ = nullptr;
-    QProcess* gst_ = nullptr;          // Linux/Wayland: GStreamer liefert die Bilder an ffmpeg
+    RecProcess* proc_ = nullptr;
     WaylandCapture* wayland_ = nullptr;
     QSize waylandOut_;                 // Bildgröße, die GStreamer liefert
     QSize native_ = QSize(1920, 1080); // Bildschirmgröße der laufenden Aufnahme
-    void stopGst();
     std::unique_ptr<SystemAudioPipe> sysAudio_;
     std::deque<Chunk> chunks_;
+    std::deque<Segment> segs_;
+    std::deque<Key> keys_;
+    double clockBase_ = 0;   // Systemzeit des Zeit-Nullpunkts in Sekunden, 0 = noch keiner
+    QSet<QString> saving_;   // Clips, die gerade geschrieben werden
+    int gpuMode_ = 0;       // Windows: 2 = Bild bleibt auf der Grafikkarte, 1 = nur Verkleinern dort, 0 = alles im Prozessor
+    bool preparing_ = false; // PC-Prüfung läuft im Hintergrund, danach geht es los
     qint64 total_ = 0;
     QElapsedTimer clock_, runTime_;
     QTimer retry_, watchdog_;
@@ -116,11 +137,11 @@ private:
     bool forceGdi_ = false;   // Windows: Desktop Duplication geht hier nicht (z. B. Laptop mit zwei Grafikkarten)
     QByteArray errTail_;
     // Wächter: ffmpeg kann weiterlaufen, obwohl keine Bilder mehr kommen (nur noch Ton im Puffer)
-    qint64 launchedAt_ = 0, lastVideo_ = -1;  // clock_-Zeit des Starts / des letzten Videobilds
+    qint64 launchedAt_ = 0, lastVideo_ = -1;   // clock_-Zeit des Starts / des letzten Videobilds
     QByteArray tsCarry_;                      // angefangenes TS-Paket aus dem letzten Lesevorgang
     // Wächter Bild/Ton: letzte PTS (90 kHz) im Strom, Sekunden mit großem Versatz, letzter Neustart deswegen
     qint64 videoPts_ = -1, audioPts_ = -1, lastGapRestart_ = -1;
     int gapSecs_ = 0;
     qint64 wallSkew_ = 0;  // Systemuhr minus clock_ (springt bei Standby)
-    void notePes(const uchar* packet, qint64 now);
+    void notePes(const uchar* packet, qint64 off, qint64 now);
 };
