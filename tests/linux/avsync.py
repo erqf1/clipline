@@ -52,7 +52,13 @@ def play(secs):
             if len(loud):
                 last = now
     threading.Thread(target=listen, daemon=True).start()
-    shown, own_ms = [], []
+    shown, own_ms = [], [0]
+
+    def own_latency():
+        info = subprocess.run(["pactl", "list", "source-outputs"], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout
+        for b in info.split("Source Output #"):
+            if "parec" in b:
+                own_ms[0] = sum(int(x) for x in re.findall(r"(?:Buffer|Source) Latency: (\d+) usec", b)) / 1e3
     t0 = time.time()
     # Unregelmäßige Abstände, damit jeder Blitz eindeutig zu einem Piep gehört
     rng = random.Random(1)
@@ -77,19 +83,14 @@ def play(secs):
             d.flush()
         p.stdin.write(tone[(i - lit) * n:(i - lit + 1) * n].tobytes() if lit >= 0 else quiet)
         p.stdin.flush()
-        if i % 300 == 299 and len(shown) > 2:
-            lag = [min((h - f for h in heard if h >= f - 0.05), default=None) for f in shown[-20:-1]]
-            lag = [x for x in lag if x is not None and x < 0.6]
-            if lag:
-                # Das Mithören hat selbst eine Latenz, die der Tonserver kennt
-                info = subprocess.run(["pactl", "list", "source-outputs"], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout
-                own = [b for b in info.split("Source Output #") if "parec" in b]
-                us = sum(int(x) for x in re.findall(r"(?:Buffer|Source) Latency: (\d+) usec", own[0])) if own else 0
-                own_ms[:] = [us / 1e3]
-                table = [(f, min((h - f for h in list(heard) if h >= f - 0.05), default=None)) for f in shown[:-1]]
-                with open(LAGFILE + ".tmp", "w") as f:
-                    json.dump([(t, l * 1000 - us / 1e3) for t, l in table if l is not None and l < 0.9], f)
-                os.replace(LAGFILE + ".tmp", LAGFILE)
+        if i % 100 == 99:
+            # Das Mithören hat selbst eine Latenz, die der Tonserver kennt (eigener Thread: darf das Blitzen nicht aufhalten)
+            if i % 300 == 99:
+                threading.Thread(target=own_latency, daemon=True).start()
+            table = [(f, min((h - f for h in list(heard) if h >= f - 0.05), default=None)) for f in shown]
+            with open(LAGFILE + ".tmp", "w") as f:
+                json.dump([(t, l * 1000 - own_ms[0]) for t, l in table if l is not None and l < 0.9], f)
+            os.replace(LAGFILE + ".tmp", LAGFILE)
         left = t0 + (i + 1) / 100 - time.time()
         if left > 0:
             time.sleep(left)
@@ -139,11 +140,14 @@ def check(clip, limit, raw):
         for s in range(len(log)):
             at = np.array(used) - used[0] + log[s, 0]
             i = np.abs(log[:, 0][None, :] - at[:, None]).argmin(axis=1)
-            err = np.median(np.abs(log[i, 0] - at)) + np.mean(np.abs(log[i, 0] - at) > 0.1)
-            if best is None or err < best[0]:
-                best = (err, log[i, 1])
-        if best and best[0] < 0.1:
-            own = best[1]
+            gap = np.abs(log[i, 0] - at)
+            hit = gap < 0.15
+            if best is None or hit.sum() > best[0]:
+                best = (hit.sum(), np.where(hit, log[i, 1], np.nan))
+        if best is None or best[0] < max(3, len(used) * 0.6):
+            print(f"FAIL avsync: own delay of the test rig unknown ({0 if best is None else best[0]} of {len(used)} flashes matched)")
+            return 1
+        own = np.where(np.isnan(best[1]), np.nanmedian(best[1]), best[1])  # die letzten Blitze stehen evtl. noch nicht drin
     diffs = np.array(diffs) - own
     own = float(np.median(own))
     if os.environ.get("AVSYNC_DEBUG"):

@@ -134,6 +134,7 @@ private:
     int fpsFrames_ = 0, slowWindows_ = 0;
     qint64 fpsSince_ = -1, lastFpsLog_ = -1;
     bool warnedSlow_ = false;
+    bool ddaClock_ = true;    // Windows: Bild von ddagrab an der Systemuhr festmachen
     bool forceGdi_ = false;   // Windows: Desktop Duplication geht hier nicht (z. B. Laptop mit zwei Grafikkarten)
     QByteArray errTail_;
     // Wächter: ffmpeg kann weiterlaufen, obwohl keine Bilder mehr kommen (nur noch Ton im Puffer)

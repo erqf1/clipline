@@ -636,10 +636,11 @@ QStringList Recorder::buildArgs(bool withAudio) {
         a << "-t" << QString::number(stall);
     if (mon.ddaIndex >= 0 && !forceGdi_) {
         // ddagrab zählt seine Zeit ab dem ersten Bild: einmal an der Systemuhr festmachen, danach zählt seine eigene
-        a << "-f" << "lavfi" << "-i"
-          << QString("ddagrab=output_idx=%1:framerate=%2:draw_mouse=1,"
-                     "setpts='st(0,if(eq(N,0),RTCTIME-%3-PTS*TB*1e6,ld(0)))*0+PTS+ld(0)/1e6/TB'")
-                 .arg(mon.ddaIndex).arg(fps).arg(qint64(clockBase_ * 1e6));
+        QString grab = QString("ddagrab=output_idx=%1:framerate=%2:draw_mouse=1").arg(mon.ddaIndex).arg(fps);
+        if (ddaClock_)
+            grab += QString(",setpts='st(0,if(eq(N,0),RTCTIME-%1-PTS*TB*1e6,ld(0)))*0+PTS+ld(0)/1e6/TB'").arg(qint64(clockBase_ * 1e6));
+        else a << "-itsoffset" << QString::number(launchSecs, 'f', 3);  // Notlösung: Startzeit nur ungefähr
+        a << "-f" << "lavfi" << "-i" << grab;
         if (gpuMode_ >= 1) {
             // Verkleinern und Umwandeln erledigt die Grafikkarte. Vorher ging jedes Bild in voller Größe durch den
             // Prozessor (1080p60: 500 MB/s) - jetzt nur das fertige kleine, bei gpuMode_ 2 gar keins mehr
@@ -1085,6 +1086,11 @@ bool Recorder::fallBack(const QString& err) {
     auto useGdi = [&] {
 #if defined(Q_OS_WIN)
         if (forceGdi_ || findMonitor(cfg_.monitor).ddaIndex < 0) return false;
+        if (ddaClock_) {  // erst ohne den Zeitstempel-Filter: GDI ist viel langsamer
+            ddaClock_ = false;
+            appLog("record: desktop duplication failed, trying it without the clock filter");
+            return true;
+        }
         forceGdi_ = true;
         appLog("record: desktop duplication (ddagrab) does not work here, recording with GDI instead");
         return true;
