@@ -35,6 +35,8 @@ struct MicTuning {
 // ---------------------------------------------------------------- System
 bool setAutostart(bool on);
 QString ffmpegPath();
+// Seit wann hat niemand Maus oder Tastatur benutzt? (für automatische Updates; -1 = unbekannt)
+int userIdleSeconds();
 void revealInFolder(const QString& path);
 void playSaveSound();   // Clip ist gespeichert
 void playErrorSound();  // Speichern ist gescheitert (Hinweise sieht man im Vollbild-Spiel oft nicht)

@@ -5,7 +5,7 @@ nachgesehen, wie weit Blitz und Piep auseinanderliegen.
   avsync.py check <clip> [max-versatz-ms]        messen; Rückgabe 1, wenn der Versatz zu groß ist
   avsync.py check --raw <clip>                   wie ein Programm, das die Startzeiten der Spuren ignoriert (Editoren)
 """
-import os, random, re, subprocess, sys, tempfile, threading, time
+import json, os, random, re, subprocess, sys, tempfile, threading, time
 import numpy as np
 
 RATE = 48000
@@ -52,7 +52,7 @@ def play(secs):
             if len(loud):
                 last = now
     threading.Thread(target=listen, daemon=True).start()
-    shown = []
+    shown, own_ms = [], []
     t0 = time.time()
     # Unregelmäßige Abstände, damit jeder Blitz eindeutig zu einem Piep gehört
     rng = random.Random(1)
@@ -85,9 +85,11 @@ def play(secs):
                 info = subprocess.run(["pactl", "list", "source-outputs"], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout
                 own = [b for b in info.split("Source Output #") if "parec" in b]
                 us = sum(int(x) for x in re.findall(r"(?:Buffer|Source) Latency: (\d+) usec", own[0])) if own else 0
-                lag = [x - us / 1e6 for x in lag]
-                with open(LAGFILE, "w") as f:
-                    f.write(str(float(np.median(lag))))
+                own_ms[:] = [us / 1e3]
+                table = [(f, min((h - f for h in list(heard) if h >= f - 0.05), default=None)) for f in shown[:-1]]
+                with open(LAGFILE + ".tmp", "w") as f:
+                    json.dump([(t, l * 1000 - us / 1e3) for t, l in table if l is not None and l < 0.9], f)
+                os.replace(LAGFILE + ".tmp", LAGFILE)
         left = t0 + (i + 1) / 100 - time.time()
         if left > 0:
             time.sleep(left)
@@ -119,16 +121,31 @@ def check(clip, limit, raw):
             beeps.append(x)
         prev = x
     shift = starts.get("video", 0) - starts.get("audio", 0) if raw else 0
-    diffs = []
+    diffs, used = [], []
     for f in flashes:
         near = min(beeps, key=lambda x: abs(x - f), default=None)
         if near is not None and abs(near - f) < 0.45 + abs(shift):
             diffs.append((near - f + shift) * 1000)
+            used.append(f)
     if len(diffs) < 3:
         print(f"FAIL avsync: only {len(diffs)} pairs ({len(flashes)} flashes, {len(beeps)} beeps)")
         return 1
-    own = float(open(LAGFILE).read()) * 1000 if os.path.exists(LAGFILE) else 0  # so spät kommt der Piep schon aus dem Prüfstand
+    # So spät kommt jeder Piep schon aus dem Prüfstand (unter Last ändert sich das laufend). Welcher Blitz im Clip welcher
+    # im Protokoll ist, verraten die unregelmäßigen Abstände.
+    own = np.zeros(len(diffs))
+    if os.path.exists(LAGFILE):
+        log = np.array(json.load(open(LAGFILE)))
+        best = None
+        for s in range(len(log)):
+            at = np.array(used) - used[0] + log[s, 0]
+            i = np.abs(log[:, 0][None, :] - at[:, None]).argmin(axis=1)
+            err = np.median(np.abs(log[i, 0] - at)) + np.mean(np.abs(log[i, 0] - at) > 0.1)
+            if best is None or err < best[0]:
+                best = (err, log[i, 1])
+        if best and best[0] < 0.1:
+            own = best[1]
     diffs = np.array(diffs) - own
+    own = float(np.median(own))
     if os.environ.get("AVSYNC_DEBUG"):
         print("     pairs (ms):", " ".join(f"{d:+.0f}" for d in diffs))
     worst, med = float(np.abs(diffs).max()), float(np.median(diffs))

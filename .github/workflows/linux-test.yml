@@ -89,6 +89,8 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
+      - name: Sound timeline of the Windows mixer (drift, stalls, bad timestamps)
+        run: g++ -std=c++17 -O2 -Isrc tests/timeline_test.cpp -o timeline_test && ./timeline_test
       - name: Picture and sound in sync
         run: bash tests/linux/avsync.sh build/clipline "$RUNNER_TEMP/av"
 

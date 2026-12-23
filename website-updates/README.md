@@ -2,7 +2,7 @@
 
 Die Website liegt nicht in diesem Repository. Hier liegt, was in `Websites/clip` übernommen werden soll.
 
-- `changelog-<version>.html`: Eintrag für `changelog.html`, jeweils oben über der vorigen Version einfügen (neu: `changelog-1.11.0.html`).
+- `changelog-<version>.html`: Eintrag für `changelog.html`, jeweils oben über der vorigen Version einfügen (neu: `changelog-1.12.0.html`).
 - `img/`: echte Bilder der Fenster als WebP, unsichtbar erzeugt mit `tools/siteshots.sh` (Deutsch, zwei Bildschirme).
 
 ## Bilder

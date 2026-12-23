@@ -12,9 +12,9 @@
 #include "recproc.h"
 
 bool runQuietly(const QStringList& args, const QList<QByteArray>& feed, int timeoutMs, QByteArray* out, QString* err,
-                const std::function<bool(const QByteArray&)>& progress) {
+                const std::function<bool(const QByteArray&)>& progress, bool background) {
     QProcess p;
-    applyPriority(p, ProcPriority::Background);
+    if (background) applyPriority(p, ProcPriority::Background);
     p.start(ffmpegPath(), withoutRejected(args));
     if (!p.waitForStarted(20000)) {
         if (err) *err = p.errorString();
@@ -104,13 +104,14 @@ ClipJob::Result ClipJob::run() const {
         ok = runQuietly(a + video + audio + end, data, timeout, nullptr, &err) && good();
         if (!ok) appLog("save: converting failed, keeping the recorded quality: " + err.right(200).simplified());
     }
+    // Umpacken kostet kaum Rechenzeit: normaler Vorrang, sonst dauert es auf einem ausgelasteten PC ewig
     // Nur umpacken - auch dann, wenn das Umrechnen schiefging (z. B. Encoder belegt): lieber in Aufnahmequalität
     // speichern als gar nicht
     if (!ok && canCopy) {
         QFile::remove(part);
         ok = runQuietly(QStringList{"-hide_banner", "-loglevel", "error", "-y"} + in +
                             QStringList{"-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"} + audio + end,
-                        data, timeout, nullptr, &err) && good();
+                        data, timeout, nullptr, &err, {}, joined) && good();
     }
     if (!ok) {
         QFile::remove(part);  // keine leere/kaputte Datei im Clip-Ordner liegen lassen
@@ -120,7 +121,7 @@ ClipJob::Result ClipJob::run() const {
     QByteArray crc;
     QString info;
     const bool readable = runQuietly({"-hide_banner", "-nostats", "-i", part, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"}, {},
-                                     timeout, &crc, &info);
+                                     timeout, &crc, &info, {}, false);
     if (!QFile::rename(part, out)) {
         QFile::remove(part);
         return {false, L("Could not save the clip.")};

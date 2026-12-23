@@ -26,8 +26,8 @@ struct ClipJob {
     Result run() const;
 };
 
-// ffmpeg mit niedrigem Vorrang ausführen und warten; feed geht an stdin. progress bekommt Zeilen von stdout, false = abbrechen
+// ffmpeg ausführen und warten (background = nur mit der Rechenzeit, die Spiele übrig lassen); feed geht an stdin. progress bekommt Zeilen von stdout, false = abbrechen
 bool runQuietly(const QStringList& args, const QList<QByteArray>& feed, int timeoutMs, QByteArray* out, QString* err,
-                const std::function<bool(const QByteArray&)>& progress = {});
+                const std::function<bool(const QByteArray&)>& progress = {}, bool background = true);
 // Optionen weglassen, die dieses ffmpeg ablehnt (recorder.cpp)
 QStringList withoutRejected(const QStringList& args);

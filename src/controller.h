@@ -1,5 +1,6 @@
 #pragma once
 #include <QAction>
+#include <QElapsedTimer>
 #include <QLocalServer>
 #include <QMenu>
 #include <QPointer>
@@ -65,6 +66,8 @@ private:
     Config cfg_;
     std::vector<std::pair<QString, std::unique_ptr<Recorder>>> recs_;
     bool paused_ = false;
+    QElapsedTimer upSince_;
+    int keyRetries_ = 0;
     GlobalHotkey hotkey_, muteHotkey_;
     std::vector<std::unique_ptr<GlobalHotkey>> extraKeys_;  // Clip-Knopf 2, 3, …
     QMenu menu_;  // vor tray_: muss länger leben als das Tray-Symbol

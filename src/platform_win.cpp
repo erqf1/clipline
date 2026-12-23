@@ -926,3 +926,8 @@ bool processMicFile(const QString& inRaw, const QString& outRaw, const MicTuning
     out.write(reinterpret_cast<const char*>(dst.data()), qint64(dst.size() * sizeof(float)));
     return true;
 }
+
+int userIdleSeconds() {
+    LASTINPUTINFO li = {sizeof(li), 0};
+    return GetLastInputInfo(&li) ? int((GetTickCount() - li.dwTime) / 1000) : -1;
+}

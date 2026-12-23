@@ -235,3 +235,7 @@ void playErrorSound() {
 #ifndef Q_OS_LINUX
 bool desktopNotify(const QString&, const QString&, int, bool) { return false; }  // Windows/macOS: Tray-Hinweise
 #endif
+
+#ifndef Q_OS_WIN
+int userIdleSeconds() { return -1; }
+#endif
