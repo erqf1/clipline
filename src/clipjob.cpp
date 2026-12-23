@@ -90,10 +90,12 @@ static QString clipProblem(bool ok, const QByteArray& crc, const QString& info, 
 ClipJob::Result ClipJob::run() const {
     // Lange Clips auf langsamen PCs dürfen dauern (vorher war immer nach 3 Minuten Schluss)
     const int timeout = std::max(180, secs * 8) * 1000;
+    // Erst fertig umbenennen: Die Galerie (und Cloud-Ordner) sollen keine halben Dateien sehen
+    const QString part = out + ".part";
     const QStringList in = {"-f", "mpegts", "-probesize", "32M", "-i", "pipe:0"};
     const QStringList audio = joined ? QStringList{"-af", "aresample=async=1:min_hard_comp=0.01", "-c:a", "aac", "-b:a", "160k"} : QStringList{"-c:a", "copy"};
-    const QStringList end = {"-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out};
-    auto good = [this] { return QFileInfo(out).size() > 1024; };
+    const QStringList end = {"-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-f", "mp4", part};
+    auto good = [&part] { return QFileInfo(part).size() > 1024; };
     QString err;
     bool ok = false;
     if (!video.isEmpty()) {
@@ -105,19 +107,23 @@ ClipJob::Result ClipJob::run() const {
     // Nur umpacken - auch dann, wenn das Umrechnen schiefging (z. B. Encoder belegt): lieber in Aufnahmequalität
     // speichern als gar nicht
     if (!ok && canCopy) {
-        QFile::remove(out);
+        QFile::remove(part);
         ok = runQuietly(QStringList{"-hide_banner", "-loglevel", "error", "-y"} + in +
                             QStringList{"-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"} + audio + end,
                         data, timeout, nullptr, &err) && good();
     }
     if (!ok) {
-        QFile::remove(out);  // keine leere/kaputte Datei im Clip-Ordner liegen lassen
+        QFile::remove(part);  // keine leere/kaputte Datei im Clip-Ordner liegen lassen
         return {false, err.isEmpty() ? L("Could not save the clip.") : err};
     }
     // Gespeicherten Clip nachprüfen: Bild über die ganze Länge, keine Lücken, Ton falls eingestellt
     QByteArray crc;
     QString info;
-    const bool readable = runQuietly({"-hide_banner", "-nostats", "-i", out, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"}, {},
+    const bool readable = runQuietly({"-hide_banner", "-nostats", "-i", part, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"}, {},
                                      timeout, &crc, &info);
+    if (!QFile::rename(part, out)) {
+        QFile::remove(part);
+        return {false, L("Could not save the clip.")};
+    }
     return {true, clipProblem(readable, crc, info, secs, wantAudio)};
 }

@@ -35,6 +35,7 @@ set(CLIPLINE_SOURCES
     src/recproc.h src/recproc.cpp
     src/clipjob.h src/clipjob.cpp
     src/avtimeline.h
+    src/shrink.h src/shrink.cpp
     src/setup.h src/setup.cpp
     src/gallery.h src/gallery.cpp
     src/controller.h src/controller.cpp

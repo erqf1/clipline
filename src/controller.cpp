@@ -128,6 +128,15 @@ Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cf
 #endif
     connect(&muteHotkey_, &GlobalHotkey::activated, this, &Controller::toggleMute);
 
+    connect(&shrinker_, &Shrinker::done, this, [this](const QString& path, const QString& error) {
+        if (!path.isEmpty()) notify(L("Ready to paste (Ctrl+V)"), QFileInfo(path).fileName(), QSystemTrayIcon::Information, 6000);
+        else if (!error.isEmpty()) notify("Clipline", error, QSystemTrayIcon::Warning, 6000);
+        if (gallery_) gallery_->reload();
+    });
+    // Reste, falls Clipline beim Schreiben eines Clips beendet wurde
+    if (!quiet)
+        for (const QFileInfo& f : QDir(cfg_.clipsDir).entryInfoList({"Clip *.mp4.part"}, QDir::Files)) QFile::remove(f.absoluteFilePath());
+
     paused_ = noRecord;
     applyConfig(cfg_, true);
     if (!quiet) tray_.show();
@@ -137,7 +146,11 @@ Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cf
 }
 
 void Controller::suggestEconomy() {
-    if (cfg_.economy() || !Recorder::pcCheckCached()) return;
+    if (cfg_.economy()) return;
+    if (!Recorder::pcCheckCached()) {  // die Prüfung läuft noch im Hintergrund - gerade auf langsamen PCs dauert sie
+        QTimer::singleShot(10000, this, &Controller::suggestEconomy);
+        return;
+    }
     const Recorder::PcCheck pc = Recorder::pcCheck();
     const Config rec = effective().recordingConfig();
     QSize native = findMonitor(rec.monitor).rect.size();
@@ -166,6 +179,7 @@ Controller::~Controller() {
     hotkey_.disconnect(this);
     // Aufnahme beenden, angefangenen Clip noch fertig schreiben
     recs_.clear();
+    shrinker_.cancel();
     if (!waitForWorkers(20000)) appLog("quit: background work did not finish in time");
 }
 

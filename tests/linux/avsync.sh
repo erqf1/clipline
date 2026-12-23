@@ -81,7 +81,7 @@ CONF
     else echo "FAIL $name: ${len:-0} s instead of ${secs} s"; FAILS=$((FAILS + 1)); fi
     ffmpeg -v error -i "$clip" -f null - 2> "$OUT/decode-$name.txt"
     if [ -s "$OUT/decode-$name.txt" ]; then echo "FAIL $name: decode errors: $(head -2 "$OUT/decode-$name.txt" | tr '\n' ' ')"; FAILS=$((FAILS + 1)); fi
-    python3 "$DIR/avsync.py" check "$clip" "${7:-80}" || FAILS=$((FAILS + 1))
+    AVSYNC_DEBUG=1 python3 "$DIR/avsync.py" check "$clip" "${7:-80}" || FAILS=$((FAILS + 1))
     # So sehen es Programme, die Startzeiten der Spuren nicht beachten (Schnittprogramme, manche Handys)
     python3 "$DIR/avsync.py" check --raw "$clip" "${7:-80}" || FAILS=$((FAILS + 1))
 }

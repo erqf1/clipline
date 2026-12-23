@@ -28,7 +28,7 @@ double worst(const Case& c, size_t* clicks, double* rate) {
     int64_t written = 0, dev = 0;     // dev = Sample-Zähler der Soundkarte
     double wake = 0;                  // nächster Durchlauf des Mischers (Sekunden)
     double nextStall = c.stallEvery;
-    int64_t lastClick = -kRate;
+    int64_t lastClick = 0;  // erster Klick nach 1 s: genau bei 0 könnte ihn ein ungenauer Zeitstempel vor den Anfang schieben
     std::vector<std::pair<std::vector<float>, int64_t>> device;  // was die Soundkarte puffert
     for (double now = 0; now < c.secs; now += 0.005) {
         while (double(dev + kPacket) / (kRate * (1 + c.drift)) <= now) {
