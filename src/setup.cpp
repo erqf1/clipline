@@ -31,6 +31,7 @@
 #include <QVBoxLayout>
 #include "i18n.h"
 #include "look.h"
+#include "updater.h"
 #if defined(Q_OS_LINUX)
 #include "wayland_capture.h"
 static bool waylandSession() { return WaylandCapture::isWaylandSession(); }
@@ -739,6 +740,30 @@ QWidget* ConfigPages::folderPage(bool welcome) {
     updNote->setChecked(cfg_.updateNotify);
     connect(updNote, &QCheckBox::toggled, this, [this](bool on) { cfg_.updateNotify = on; emit changed(); });
     v->addWidget(updNote);
+    if (!welcome) {
+        // Updates: automatisch (ohne Nachfrage) oder auf Knopfdruck
+        auto* updAuto = new QCheckBox(L("Install updates automatically"));
+        updAuto->setObjectName("autoUpdate");
+        updAuto->setChecked(Updater::automatic());
+        updAuto->setEnabled(Updater::canAutomatic());
+        connect(updAuto, &QCheckBox::toggled, this, [](bool on) { Updater::setAutomatic(on); });
+        v->addWidget(updAuto);
+        v->addWidget(label(Updater::canAutomatic() ? L(
+#ifdef Q_OS_WIN
+                                                         "Without asking: when you quit, right after starting or while nobody is using the PC."
+#else
+                                                         "Without asking: when you quit or right after starting."
+#endif
+                                                         )
+                                                   : L("Not possible here: installing needs a password or administrator rights."), "muted"));
+        auto* row = new QHBoxLayout;
+        auto* now = new QPushButton(L("Check for updates"));
+        now->setObjectName("checkUpdates");
+        connect(now, &QPushButton::clicked, this, [] { if (Updater::instance()) Updater::instance()->check(true); });
+        row->addWidget(now);
+        row->addWidget(label(L("Version %1").arg(APP_VERSION), "muted"), 1);
+        v->addLayout(row);
+    }
     v->addStretch();
     return w;
 }

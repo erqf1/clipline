@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QSet>
 #include <QInputDialog>
 #include <QLocale>
 #include <QMenu>
@@ -26,6 +27,7 @@
 #include "i18n.h"
 #include "look.h"
 #include "platform.h"
+#include "recproc.h"
 
 static constexpr int kPathRole = Qt::UserRole + 1;
 static constexpr int kSizeRole = Qt::UserRole + 2;
@@ -35,6 +37,13 @@ static constexpr int kTimeRole = Qt::UserRole + 3;
 ThumbCache::ThumbCache(QObject* parent) : QObject(parent) {
     dir_ = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs";
     QDir().mkpath(dir_);
+    index_ = std::make_unique<QSettings>(dir_ + "/index.ini", QSettings::IniFormat);
+}
+
+// Vorschaubilder nur für das behalten, was gerade gebraucht wird: 1000 Clips wären sonst ~500 MB
+void ThumbCache::shrinkCache() {
+    if (cache_.size() < 300) return;
+    for (auto it = cache_.begin(); it != cache_.end();) it = it->pending ? std::next(it) : cache_.erase(it);
 }
 
 QString ThumbCache::key(const QString& path) const {
@@ -47,13 +56,13 @@ QString ThumbCache::key(const QString& path) const {
 const ThumbCache::Info& ThumbCache::get(const QString& path) {
     auto it = cache_.find(path);
     if (it != cache_.end()) return *it;
+    shrinkCache();
     Info info;
     const QString k = key(path);
-    QSettings idx(dir_ + "/index.ini", QSettings::IniFormat);
     const QString jpg = dir_ + "/" + k + ".jpg";
-    if (QFileInfo::exists(jpg) && idx.contains(k)) {
+    if (QFileInfo::exists(jpg) && index_->contains(k)) {
         info.pix.load(jpg);
-        info.duration = idx.value(k).toDouble();
+        info.duration = index_->value(k).toDouble();
     } else {
         info.pending = true;
         queue_ << path;
@@ -76,12 +85,12 @@ void ThumbCache::next() {
         auto m = QRegularExpression(R"(Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?))").match(err);
         if (m.hasMatch()) info.duration = m.captured(1).toInt() * 3600 + m.captured(2).toInt() * 60 + m.captured(3).toDouble();
         info.pix.load(jpg);
-        QSettings idx(dir_ + "/index.ini", QSettings::IniFormat);
-        idx.setValue(key(cur_), info.duration);
+        index_->setValue(key(cur_), info.duration);
         emit ready(cur_);
         next();
     });
-    proc_->start(ffmpegPath(), {"-hide_banner", "-y", "-ss", "1", "-i", cur_, "-frames:v", "1", "-vf", "scale=480:-2",
+    applyPriority(*proc_, ProcPriority::Background);
+    proc_->start(ffmpegPath(), {"-hide_banner", "-y", "-threads", "1", "-ss", "1", "-i", cur_, "-frames:v", "1", "-vf", "scale=480:-2",
                                 "-q:v", "4", jpg});
 }
 
@@ -202,7 +211,7 @@ private:
                          QRectF(src.rect()));
         }
         q.end();
-        if (rounded_.size() > 600) rounded_.clear();  // sehr viele Clips: Speicher begrenzen
+        if (rounded_.size() > 300) rounded_.clear();  // sehr viele Clips: Speicher begrenzen
         rounded_.insert(key, pm);
         return pm;
     }
@@ -270,6 +279,26 @@ GalleryWindow::GalleryWindow(Controller* ctl) : ctl_(ctl) {
     sub->addWidget(new QLabel("·"));
     sub->addWidget(count_);
     sub->addStretch();
+    shrinkBox_ = new QWidget;
+    auto* sb = new QHBoxLayout(shrinkBox_);
+    sb->setContentsMargins(0, 0, 0, 0);
+    sb->setSpacing(8);
+    auto* what = new QLabel(L("Shrinking for Discord…"));
+    what->setObjectName("muted");
+    sb->addWidget(what);
+    shrinkBar_ = new QProgressBar;
+    shrinkBar_->setRange(0, 100);
+    shrinkBar_->setTextVisible(false);
+    shrinkBar_->setFixedSize(140, 8);
+    sb->addWidget(shrinkBar_, 0, Qt::AlignVCenter);
+    auto* stop = new QPushButton(L("Cancel"));
+    stop->setObjectName("flat");
+    connect(stop, &QPushButton::clicked, this, [this] { ctl_->shrinker().cancel(); });
+    sb->addWidget(stop);
+    sub->addWidget(shrinkBox_);
+    connect(&ctl_->shrinker(), &Shrinker::progress, this, &GalleryWindow::updateShrink);
+    connect(&ctl_->shrinker(), &Shrinker::done, this, &GalleryWindow::updateShrink);
+    updateShrink();
     v->addLayout(sub);
 
     // Raster
@@ -328,17 +357,41 @@ void GalleryWindow::reload() {
         watcher_.addPath(dir);
     }
     const QString keep = selected();
-    model_.clear();
+    // Nur ändern, was sich geändert hat: Bei vielen Clips baute die Liste sonst nach jedem Speichern alles neu auf und
+    // sprang nach oben
     const QFileInfoList files = QDir(dir).entryInfoList({"*.mp4", "*.mkv", "*.mov"}, QDir::Files, QDir::Time);
-    for (const QFileInfo& fi : files) {
-        auto* it = new QStandardItem;
+    QSet<QString> there;
+    for (const QFileInfo& fi : files) there.insert(fi.absoluteFilePath());
+    for (int row = model_.rowCount() - 1; row >= 0; --row)
+        if (!there.contains(model_.item(row)->data(kPathRole).toString())) model_.removeRow(row);
+    auto fill = [](QStandardItem* it, const QFileInfo& fi) {
         it->setData(fi.absoluteFilePath(), kPathRole);
         it->setData(fi.size(), kSizeRole);
         it->setData(fi.lastModified(), kTimeRole);
         it->setToolTip(fi.fileName());
         it->setEditable(false);
-        model_.appendRow(it);
-        if (fi.absoluteFilePath() == keep) view_->setCurrentIndex(model_.indexFromItem(it));
+    };
+    for (int row = 0; row < files.size(); ++row) {
+        const QFileInfo& fi = files[row];
+        const QString path = fi.absoluteFilePath();
+        QStandardItem* it = row < model_.rowCount() ? model_.item(row) : nullptr;
+        if (it && it->data(kPathRole).toString() == path) {
+            if (it->data(kSizeRole).toLongLong() != fi.size() || it->data(kTimeRole).toDateTime() != fi.lastModified()) {
+                thumbs_.forget(path);
+                fill(it, fi);
+            }
+            continue;
+        }
+        // Neu oder verschoben (umbenannt, Zeit geändert): an der richtigen Stelle einsetzen
+        for (int r = row + 1; r < model_.rowCount(); ++r)
+            if (model_.item(r)->data(kPathRole).toString() == path) {
+                model_.removeRow(r);
+                break;
+            }
+        it = new QStandardItem;
+        fill(it, fi);
+        model_.insertRow(row, it);
+        if (path == keep) view_->setCurrentIndex(model_.indexFromItem(it));
     }
     folder_->setText(QDir::toNativeSeparators(dir));
     count_->setText(files.size() == 1 ? L("1 clip") : L("%1 clips").arg(files.size()));
@@ -350,6 +403,11 @@ void GalleryWindow::reload() {
                              L("Press %1 and the last %2 are saved here.")
                                  .arg("<b>" + ctl_->keyText(ctl_->config().hotkey) + "</b>",
                                       fmtDuration(ctl_->config().clipSeconds))));
+}
+
+void GalleryWindow::updateShrink() {
+    shrinkBox_->setVisible(ctl_->shrinker().busy());
+    shrinkBar_->setValue(ctl_->shrinker().percent());
 }
 
 void GalleryWindow::updateStatus() {
@@ -401,6 +459,11 @@ void GalleryWindow::contextMenu(const QPoint& pos) {
     QMenu m(this);
     m.addAction(icon(Ic::Play, pal.text), L("Play"), this, [this, path] { openClip(path); });
     m.addAction(icon(Ic::Reveal, pal.text), L("Show in folder"), this, [path] { revealInFolder(path); });
+    // Verkleinern und zum Einfügen in die Zwischenablage legen. Die Größen sind die Grenzen von Discord.
+    QMenu* small = m.addMenu(L("Shrink for Discord"));
+    small->setEnabled(!ctl_->shrinker().busy());
+    for (const auto& [mb, text] : {std::pair<int, QString>{10, "10 MB"}, {50, "50 MB (Nitro Basic)"}, {500, "500 MB (Nitro)"}})
+        small->addAction(text, this, [this, path, mb = mb] { ctl_->shrinker().start(path, mb); });
     m.addSeparator();
     m.addAction(icon(Ic::Rename, pal.text), L("Rename…"), this, [this, path] {
         QFileInfo fi(path);

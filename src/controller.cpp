@@ -45,6 +45,7 @@ QString serverName() {
 }
 
 Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cfg_(cfg) {
+    upSince_.start();
     tray_.setContextMenu(&menu_);
     auto* open = menu_.addAction(L("Open Clipline"), this, &Controller::showGallery);
     QFont f = open->font();
@@ -94,6 +95,12 @@ Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cf
                                 L("You're using the latest version."), L("Cancel")};
         };
         uo.quit = [this] { quit(); };
+        // Automatische Updates: Clipline läuft immer und wird selten beendet. Neu starten nur, wenn es niemanden stört -
+        // gleich nach dem Start (im Puffer ist noch nichts) oder wenn der PC gerade unbenutzt ist.
+        uo.quietArgs = {"--background"};
+        uo.mayRestartNow = [this] {
+            return !gallery_ && !settingsOpen_ && !shrinker_.busy() && (upSince_.elapsed() < 120000 || userIdleSeconds() >= 600);
+        };
         // Automatisch gefunden: nie per Dialog mitten ins Spiel fragen. Nur Tray-Eintrag und (einmal je Version,
         // abschaltbar) eine Benachrichtigung; gefragt wird erst, wenn man darauf klickt.
         uo.onAvailable = [this](const QString& ver) {
@@ -128,6 +135,15 @@ Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cf
 #endif
     connect(&muteHotkey_, &GlobalHotkey::activated, this, &Controller::toggleMute);
 
+    connect(&shrinker_, &Shrinker::done, this, [this](const QString& path, const QString& error) {
+        if (!path.isEmpty()) notify(L("Ready to paste (Ctrl+V)"), QFileInfo(path).fileName(), QSystemTrayIcon::Information, 6000);
+        else if (!error.isEmpty()) notify("Clipline", error, QSystemTrayIcon::Warning, 6000);
+        if (gallery_) gallery_->reload();
+    });
+    // Reste, falls Clipline beim Schreiben eines Clips beendet wurde
+    if (!quiet)
+        for (const QFileInfo& f : QDir(cfg_.clipsDir).entryInfoList({"Clip *.mp4.part"}, QDir::Files)) QFile::remove(f.absoluteFilePath());
+
     paused_ = noRecord;
     applyConfig(cfg_, true);
     if (!quiet) tray_.show();
@@ -137,7 +153,11 @@ Controller::Controller(const Config& cfg, QObject* parent) : QObject(parent), cf
 }
 
 void Controller::suggestEconomy() {
-    if (cfg_.economy() || !Recorder::pcCheckCached()) return;
+    if (cfg_.economy()) return;
+    if (!Recorder::pcCheckCached()) {  // die Prüfung läuft noch im Hintergrund - gerade auf langsamen PCs dauert sie
+        QTimer::singleShot(10000, this, &Controller::suggestEconomy);
+        return;
+    }
     const Recorder::PcCheck pc = Recorder::pcCheck();
     const Config rec = effective().recordingConfig();
     QSize native = findMonitor(rec.monitor).rect.size();
@@ -164,6 +184,10 @@ Controller::~Controller() {
         rec->disconnect(this);
     }
     hotkey_.disconnect(this);
+    // Aufnahme beenden, angefangenen Clip noch fertig schreiben
+    recs_.clear();
+    shrinker_.cancel();
+    if (!waitForWorkers(20000)) appLog("quit: background work did not finish in time");
 }
 
 Config Controller::effective() const {
@@ -346,6 +370,18 @@ void Controller::registerHotkey() {
     }
     hotkeyOk_ = hotkey_.set(cfg_.hotkey);
     appLog(QString("hotkey: %1 %2").arg(cfg_.hotkey, hotkeyOk_ ? "set" : "NOT set"));
+    // Beim Anmelden ist manchmal noch nicht alles bereit (oder ein anderes Programm hält die Taste nur kurz): erst ein
+    // paarmal leise wiederholen, dann melden
+    if (!hotkeyOk_ && GlobalHotkey::supported() && keyRetries_ < 4) {
+        ++keyRetries_;
+        QTimer::singleShot(2000 * keyRetries_, this, [this] {
+            if (hotkeyOk_ || settingsOpen_) return;
+            registerHotkey();
+            refreshTray();
+        });
+        return;
+    }
+    keyRetries_ = 0;
     if (!hotkeyOk_) {
         const QString key = QKeySequence(cfg_.hotkey).toString(QKeySequence::NativeText);
         hotkeyHint(GlobalHotkey::supported()

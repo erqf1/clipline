@@ -35,6 +35,8 @@ struct MicTuning {
 // ---------------------------------------------------------------- System
 bool setAutostart(bool on);
 QString ffmpegPath();
+// Seit wann hat niemand Maus oder Tastatur benutzt? (für automatische Updates; -1 = unbekannt)
+int userIdleSeconds();
 void revealInFolder(const QString& path);
 void playSaveSound();   // Clip ist gespeichert
 void playErrorSound();  // Speichern ist gescheitert (Hinweise sieht man im Vollbild-Spiel oft nicht)
@@ -97,7 +99,9 @@ public:
     static QString ffmpegFormat() { return "f32le"; }
     static int rate() { return 48000; }
     static int channels() { return 2; }
-    void start();
+    // Nullpunkt der Ton-Zeitachse = jetzt. Kommt ffmpeg erst später dazu (langsamer PC), beginnt der Ton mit Stille bis
+    // dahin - so weiß die Aufnahme genau, zu welchem Zeitpunkt jedes Sample gehört. Rückgabe: Systemzeit in Sekunden.
+    double start();
     void stop();
 
 private:

@@ -349,6 +349,13 @@ int main(int argc, char* argv[]) {
     if (const int t = args.indexOf("--settingstest"); t >= 0 && t + 1 < args.size())
         return settingsTest(args[t + 1], t + 2 < args.size() ? args[t + 2].toInt() : 30,
                             t + 3 < args.size() ? args[t + 3].toUInt() : 1);
+    // Clip verkleinern ohne Fenster: --shrink <datei> <MB>
+    if (const int sh = args.indexOf("--shrink"); sh >= 0 && sh + 2 < args.size()) {
+        QString error;
+        const QString out = Shrinker::shrinkFile(args[sh + 1], args[sh + 2].toInt(), [](int) { return true; }, &error);
+        fprintf(out.isEmpty() ? stderr : stdout, "%s\n", qPrintable(out.isEmpty() ? error : out));
+        return out.isEmpty() ? 1 : 0;
+    }
     // Stil wie das System prüfen (unsichtbar): --looktest <ordner>
     if (const int lt = args.indexOf("--looktest"); lt >= 0 && lt + 1 < args.size()) return lookTest(args[lt + 1]);
     // Bilder für die Website (unsichtbar): --siteshots <ordner>

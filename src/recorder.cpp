@@ -11,7 +11,8 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
-#include <QTemporaryFile>
+#include <QProcess>
+#include <QTemporaryDir>
 #include <QThread>
 #include <mutex>
 #include "i18n.h"
@@ -23,6 +24,7 @@
 
 static constexpr int kTsPacket = 188;
 static constexpr qint64 kStallMs = 6000;        // so lange ohne neues Bild = Aufnahme hängt
+static constexpr double kMinPsnr = 28;          // so ähnlich muss das Bild von der Grafikkarte dem normalen sein (dB)
 static constexpr qint64 kFirstFrameMs = 12000;  // Anlauf (Encoder, erstes Bild) darf länger dauern
 
 // TS-Paket, mit dem ein neues PES-Paket beginnt: Stream-ID (0xE0..0xEF Video, 0xC0..0xDF Ton) und PTS
@@ -42,12 +44,30 @@ static int pesStart(const uchar* p, qint64* pts) {
     return sid;
 }
 
+// Beginnt mit diesem PES-Anfang ein Keyframe? Entweder hat ffmpeg es markiert (random_access_indicator), oder das erste
+// Bildstück ist ein IDR (NAL-Typ 5) - AMF markiert seine Keyframes nicht immer.
+static bool keyStart(const uchar* p) {
+    const int afc = (p[3] >> 4) & 3;
+    if ((afc & 2) && p[4] > 0 && (p[5] & 0x40)) return true;
+    int i = (afc & 2) ? 5 + p[4] : 4;
+    if (i + 9 > kTsPacket) return false;
+    i += 9 + p[i + 8];  // PES-Kopf
+    for (; i + 3 < kTsPacket; ++i) {
+        if (p[i] || p[i + 1] || p[i + 2] != 1) continue;
+        const int nal = p[i + 3] & 31;
+        if (nal == 5) return true;
+        if (nal == 1) return false;
+        i += 3;
+    }
+    return false;
+}
+
 // Abstand zweier 33-Bit-PTS in Sekunden (über den Überlauf nach 26,5 h hinweg)
+constexpr qint64 kPtsWrap = qint64(1) << 33;
 static double ptsGap(qint64 a, qint64 b) {
-    constexpr qint64 wrap = qint64(1) << 33;
-    qint64 d = (a - b) % wrap;
-    if (d < 0) d += wrap;
-    if (d >= wrap / 2) d -= wrap;
+    qint64 d = (a - b) % kPtsWrap;
+    if (d < 0) d += kPtsWrap;
+    if (d >= kPtsWrap / 2) d -= kPtsWrap;
     return d / 90000.0;
 }
 
@@ -55,6 +75,8 @@ static double ptsGap(qint64 a, qint64 b) {
 // Eingang bricht ffmpeg sofort ab (exit 234, "cannot be applied to input url"). Einmal pro ffmpeg-Datei prüfen und
 // die Option dann weglassen. (Aus dem Fork Linclip von DerGamer1313)
 static QStringList inputQueue(int packets) {
+    static std::mutex m;  // die PC-Prüfung fragt im Hintergrund schon einmal nach
+    std::lock_guard<std::mutex> lock(m);
     static QString checkedFor;
     static bool supported = true;
     const QString ff = ffmpegPath();
@@ -117,6 +139,7 @@ static QStringList withoutDropped(const QStringList& args) {
 // ffmpeg ist sofort mit einer abgelehnten Option/einem abgelehnten Filter ausgestiegen: merken und ohne sie neu
 // starten. true = es gibt etwas wegzulassen. (Aus dem Fork Linclip von DerGamer1313)
 bool Recorder::adaptToFfmpeg(const QString& err) { return learnRejected(err); }
+QStringList withoutRejected(const QStringList& args) { return withoutDropped(args); }
 
 static bool learnRejected(const QString& err) {
     std::lock_guard<std::mutex> lock(droppedMutex);
@@ -251,6 +274,42 @@ static bool probeEncoder(const QString& ff, const QString& enc, QString* why) {
     return ok;
 }
 
+#if defined(Q_OS_WIN)
+// Wie viel kann auf der Grafikkarte bleiben? 2 = Bild geht direkt in den Encoder, 1 = Skalieren und Umwandeln dort,
+// 0 = nichts. Es zählt nur, was auch das richtige Bild liefert: Das Ergebnis wird mit dem Weg über den Prozessor
+// verglichen (PSNR) - manche Treiber melden Erfolg und liefern grüne oder falschfarbige Bilder.
+static int probeGpuPath(const QString& ff, const QString& enc, QString* why) {
+    const QString src = "testsrc2=s=1280x720:r=30:d=1,gblur=sigma=3,format=bgra";
+    QTemporaryDir dir;
+    const QString file = dir.filePath("probe.ts");
+    for (int mode = enc == "libx264" || enc == "h264_qsv" ? 1 : 2; mode >= 1; --mode) {
+        QStringList a = {"-hide_banner", "-v", "error", "-y", "-init_hw_device", "d3d11va=gpu", "-filter_hw_device", "gpu", "-f", "lavfi",
+                         "-i", src, "-vf",
+                         QString("hwupload,scale_d3d11=width=960:height=540:format=nv12") + (mode == 1 ? ",hwdownload,format=nv12" : "")};
+        a << Recorder::encoderArgs(enc, 8000000, true) << "-g" << "30" << "-f" << "mpegts" << file;
+        bool finished = false;
+        QString err;
+        if (!runShort(ff, a, 20000, &finished, &err)) {
+            *why = finished ? err.section('\n', 0, 0).trimmed() : "no answer in 20 s";
+            continue;
+        }
+        QProcess p;
+        p.start(ff, {"-hide_banner", "-i", file, "-f", "lavfi", "-i", src + ",scale=960:540:flags=bilinear", "-lavfi",
+                     "[0:v]format=yuv420p,setpts=N/30/TB[a];[1:v]format=yuv420p,setpts=N/30/TB[b];[a][b]psnr", "-f", "null", "-"});
+        p.waitForFinished(20000);
+        const auto m = QRegularExpression(R"(PSNR y:([\d.]+|inf) u:([\d.]+|inf) v:([\d.]+|inf))").match(QString::fromUtf8(p.readAllStandardError()));
+        const auto db = [&m](int i) { return m.captured(i) == "inf" ? 99.0 : m.captured(i).toDouble(); };
+        const double worst = m.hasMatch() ? std::min({db(1), db(2), db(3)}) : 0;
+        if (worst >= kMinPsnr) {
+            why->clear();
+            return mode;
+        }
+        *why = QString("mode %1 gives a wrong picture, %2 dB").arg(mode).arg(worst, 0, 'f', 1);
+    }
+    return 0;
+}
+#endif
+
 // Wie viele 1080p-Bilder pro Sekunde schafft der Prozessor mit x264 ("superfast", wie bei der Aufnahme)?
 static double cpuBenchmark(const QString& ff) {
     QStringList args = {"-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=2", "-vf", "format=yuv420p"};
@@ -267,7 +326,7 @@ static double cpuBenchmark(const QString& ff) {
 bool Recorder::pcCheckCached() {
     QSettings s("WSoftware", "Clipline");
     const QString ff = ffmpegPath();
-    const QString key = QString("v2|%1|%2|%3").arg(ff).arg(QFileInfo(ff).lastModified().toSecsSinceEpoch()).arg(QThread::idealThreadCount());
+    const QString key = QString("v3|%1|%2|%3").arg(ff).arg(QFileInfo(ff).lastModified().toSecsSinceEpoch()).arg(QThread::idealThreadCount());
     return s.value("pc/key").toString() == key;
 }
 
@@ -278,11 +337,13 @@ Recorder::PcCheck Recorder::pcCheck(bool forceRecheck) {
     const QString ff = ffmpegPath();
     PcCheck pc;
     pc.threads = QThread::idealThreadCount();
-    // Neu prüfen, wenn sich ffmpeg ändert (Update) - "v2": seit 1.11 mit Probe-Encode, VA-API und Media Foundation
-    const QString key = QString("v2|%1|%2|%3").arg(ff).arg(QFileInfo(ff).lastModified().toSecsSinceEpoch()).arg(pc.threads);
+    // Neu prüfen, wenn sich ffmpeg ändert (Update) - "v3": seit 1.12 mit Grafikkarten-Skalierung
+    const QString key = QString("v3|%1|%2|%3").arg(ff).arg(QFileInfo(ff).lastModified().toSecsSinceEpoch()).arg(pc.threads);
     if (!forceRecheck && s.value("pc/key").toString() == key) {
         pc.hardware = s.value("pc/hardware").toStringList();
         pc.cpuFps = s.value("pc/cpuFps").toDouble();
+        const QVariantMap g = s.value("pc/gpu").toMap();
+        for (auto it = g.begin(); it != g.end(); ++it) pc.gpu[it.key()] = it.value().toInt();
         return pc;
     }
     // Was ffmpeg überhaupt eingebaut hat (spart bei fehlenden Encodern die Probe)
@@ -310,11 +371,24 @@ Recorder::PcCheck Recorder::pcCheck(bool forceRecheck) {
             log << QString("%1 failed (%2)").arg(enc, why.left(160));
         }
     }
+#if defined(Q_OS_WIN)
+    if (built.isEmpty() || built.contains("h264")) {
+        for (const QString& enc : pc.hardware + QStringList{"libx264"}) {
+            QString why;
+            pc.gpu[enc] = probeGpuPath(ff, enc, &why);
+            log << QString("%1 graphics card path %2%3").arg(enc).arg(pc.gpu[enc]).arg(why.isEmpty() ? QString() : " (" + why.left(120) + ")");
+            if (pc.gpu[enc] == 0) break;  // Skalieren auf der Grafikkarte geht hier nicht, dann auch bei keinem anderen
+        }
+    }
+#endif
     pc.cpuFps = cpuBenchmark(ff);
     appLog(QString("encoders: %1; processor: %2 threads, x264 about %3 fps at 1080p")
                .arg(log.join(", ")).arg(pc.threads).arg(pc.cpuFps, 0, 'f', 0));
     s.setValue("pc/hardware", pc.hardware);
     s.setValue("pc/cpuFps", pc.cpuFps);
+    QVariantMap g;
+    for (auto it = pc.gpu.begin(); it != pc.gpu.end(); ++it) g[it.key()] = it.value();
+    s.setValue("pc/gpu", g);
     s.setValue("pc/key", key);
     return pc;
 }
@@ -358,10 +432,7 @@ void Recorder::applyTuning() {
 #if defined(Q_OS_WIN)
     if (sysAudio_) sysAudio_->setTuning(tuning());
 #else
-    if (wanted_) {
-        stop();
-        start();
-    }
+    relaunch();
 #endif
 }
 
@@ -375,8 +446,11 @@ void Recorder::setConfig(const Config& c) {
         slowWindows_ = 0;
         measuredFps_ = 0;
         audioOk_ = true;
-        stop();
-        start();
+        noFrameStarts_ = 0;
+        // Anderer Bildschirm oder andere Tonquellen: alter Puffer passt nicht dazu. Sonst (Auflösung, Bildrate,
+        // Qualität, Leistung) lassen sich die letzten Sekunden weiter speichern.
+        if (old.monitor != c.monitor || old.systemAudio != c.systemAudio || old.mic != c.mic) dropBuffer();
+        relaunch();
     } else if (old.micGate != c.micGate || old.micVolume != c.micVolume || old.systemVolume != c.systemVolume ||
                old.micDenoise != c.micDenoise) {
         applyTuning();
@@ -392,25 +466,62 @@ void Recorder::setMicMuted(bool muted) {
 void Recorder::start() {
     wanted_ = true;
     fails_ = 0;
-    if (encoder_.isEmpty()) {
-        chain_ = encoderChain(cfg_.encoderMode);
-        encoder_ = chain_.value(0, "libx264");
-        if (cfg_.encoderMode == "gpu" && encoder_ == "libx264")
-            emit warning(L("No graphics card encoder works on this PC. Recording uses the processor."));
-    }
-    launch();
+    if (preparing_) return;
+    if (!encoder_.isEmpty()) return launch();
+    // Encoder-Probe und Prozessor-Messung dauern beim ersten Mal (und nach einem ffmpeg-Update) einige Sekunden, auf
+    // langsamen PCs über eine Minute - im Hintergrund, damit Clipline sofort bedienbar ist
+    preparing_ = true;
+    emit stateChanged();
+    QPointer<Recorder> self(this);
+    runWorker([self] {
+        inputQueue(1);
+        const PcCheck pc = pcCheck();
+        QMetaObject::invokeMethod(qApp, [self, pc] {
+            if (!self) return;
+            self->preparing_ = false;
+            self->chain_ = (self->cfg_.encoderMode == "cpu" ? QStringList() : pc.hardware) + QStringList{"libx264"};
+            self->encoder_ = self->chain_.first();
+            self->gpuMode_ = pc.gpu.value(self->encoder_, 0);
+            if (self->cfg_.encoderMode == "gpu" && self->encoder_ == "libx264")
+                emit self->warning(L("No graphics card encoder works on this PC. Recording uses the processor."));
+            if (self->wanted_) self->launch();
+        }, Qt::QueuedConnection);
+    });
 }
 
-void Recorder::stopGst() {
-    if (!gst_) return;
-    gst_->disconnect(this);
-    if (gst_->state() != QProcess::NotRunning) {
-        gst_->terminate();
-        if (!gst_->waitForFinished(1000)) gst_->kill();
-        gst_->waitForFinished(1000);
-    }
-    gst_->deleteLater();
-    gst_ = nullptr;
+void Recorder::relaunch() {
+    if (!wanted_) return;
+    retry_.stop();
+    start();
+}
+
+void Recorder::dropBuffer() {
+    chunks_.clear();
+    segs_.clear();
+    keys_.clear();
+    clockBase_ = 0;
+}
+
+// Alles verwerfen, was älter ist als Cliplänge + Reserve
+void Recorder::trimBuffer(qint64 now) {
+    const qint64 keepFrom = now - qint64(cfg_.clipSeconds + 6) * 1000;
+    while (chunks_.size() > 1 && chunks_[1].t < keepFrom) chunks_.pop_front();
+    if (chunks_.empty()) return;
+    const qint64 first = chunks_.front().off;
+    while (!keys_.empty() && keys_.front().off < first) keys_.pop_front();
+    while (segs_.size() > 1 && segs_[1].off <= first) segs_.pop_front();
+}
+
+qint64 Recorder::ptsNow() const {
+    const double s = QDateTime::currentMSecsSinceEpoch() / 1000.0 - clockBase_;
+    return qint64(s * 90000.0) % kPtsWrap;
+}
+
+// Was in einer MP4 ohne Umrechnen zusammenpasst: gleicher Encoder, gleiche Größe, gleiche Einstellungen
+QString Recorder::streamFormat() const {
+    const QSize s = captureSize(cfg_, native_);
+    return QString("%1|%2x%3|%4|%5|%6").arg(encoder_).arg(s.width()).arg(s.height()).arg(cfg_.fps).arg(cfg_.quality)
+        .arg(cfg_.economy() || x264Fast_);
 }
 
 // Linux/Wayland: erst die Bildschirmfreigabe übers Portal (beim ersten Mal mit Dialog), dann GStreamer.
@@ -450,21 +561,11 @@ bool Recorder::startWayland() {
 void Recorder::stop() {
     wanted_ = false;
     retry_.stop();
-    stopGst();
-    if (proc_) {
-        proc_->disconnect(this);
-        if (proc_->state() != QProcess::NotRunning) {
-            proc_->write("q");
-            if (!proc_->waitForFinished(1500)) proc_->kill();
-            proc_->waitForFinished(1000);
-        }
-        proc_->deleteLater();
-        proc_ = nullptr;
-    }
+    delete proc_;  // beendet ffmpeg im Hintergrund
+    proc_ = nullptr;
     if (sysAudio_) sysAudio_->stop();
     sysAudio_.reset();
-    chunks_.clear();
-    total_ = 0;
+    dropBuffer();
     gotData_ = false;
     emit stateChanged();
 }
@@ -504,6 +605,7 @@ QStringList Recorder::buildArgs(bool withAudio) {
     QSize native = mon.rect.isEmpty() ? QSize(1920, 1080) : mon.rect.size();
     QSize out = captureSize(cfg_, native);
     bool inputScaled = false;  // Wayland: GStreamer liefert schon die Zielgröße
+    bool onGpu = false;        // Windows: Filter und evtl. Encoder arbeiten auf der Grafikkarte
     const QString fps = QString::number(cfg_.fps);
     // stdin bleibt offen, damit "q" ffmpeg sauber beendet
     QStringList a = {"-hide_banner", "-loglevel", "error"};
@@ -513,17 +615,43 @@ QStringList Recorder::buildArgs(bool withAudio) {
     int micInput = -1;  // Eingang mit dem Mikrofon, falls ffmpeg es selbst einliest (macOS/Linux)
     bool audioInVideoInput = false;
     QString audioSync;  // Linux: Filter vor jeder Tonquelle, der den Ton an der gemeinsamen Uhr hält
+    // Bild und Ton auf EINER Uhr: Alle Eingänge bekommen Zeitstempel "Sekunden seit clockBase_". Ohne das setzt ffmpeg
+    // jeden Eingang einzeln auf 0 - der Ton wird aber erst geöffnet, wenn das Bild schon läuft, und saß dann um genau
+    // diese Zeit daneben (je langsamer der PC, desto mehr).
+    const double launchSecs = QDateTime::currentMSecsSinceEpoch() / 1000.0 - clockBase_;
+    const QString clock = QString::number(clockBase_, 'f', 3);
+    // ffmpeg 7+ (Scheduler) hält einen Eingang an, dessen Strom mehr als 0,1 s vor dem langsamsten liegt, und puffert
+    // ab ffmpeg 9 nur noch 2 Pakete je Eingang. Der Ton kommt immer etwas später an als das Bild - ffmpeg bremste das
+    // Bild dann auf ~25 statt 60 fps. Deshalb tragen die Ton-Eingänge Zeitstempel, die um kAudioLead vorgezogen sind;
+    // nach dem Kodieren schiebt der Bitstream-Filter setts sie wieder zurück (der läuft erst nach dem Scheduler).
+    constexpr double kAudioLead = 0.3;
+    bool audioLead = false;
+#if !defined(Q_OS_MAC)
+    a << "-copyts";
+#endif
 
 #if defined(Q_OS_WIN)
     // Selbsttest: Bild nach N Sekunden enden lassen, der Ton läuft weiter (wie ddagrab nach "Access lost")
     if (const int stall = qEnvironmentVariableIntValue("CLIPLINE_TESTSTALL"); stall > 0 && stallRestarts_ == 0)
         a << "-t" << QString::number(stall);
     if (mon.ddaIndex >= 0 && !forceGdi_) {
-        a << "-f" << "lavfi" << "-i"
-          << QString("ddagrab=output_idx=%1:framerate=%2:draw_mouse=1").arg(mon.ddaIndex).arg(fps);
-        vpre = "hwdownload,format=bgra,";
+        // ddagrab zählt seine Zeit ab dem ersten Bild: einmal an der Systemuhr festmachen, danach zählt seine eigene
+        QString grab = QString("ddagrab=output_idx=%1:framerate=%2:draw_mouse=1").arg(mon.ddaIndex).arg(fps);
+        if (ddaClock_)
+            grab += QString(",setpts='st(0,if(eq(N,0),RTCTIME-%1-PTS*TB*1e6,ld(0)))*0+PTS+ld(0)/1e6/TB'").arg(qint64(clockBase_ * 1e6));
+        else a << "-itsoffset" << QString::number(launchSecs, 'f', 3);  // Notlösung: Startzeit nur ungefähr
+        a << "-f" << "lavfi" << "-i" << grab;
+        if (gpuMode_ >= 1) {
+            // Verkleinern und Umwandeln erledigt die Grafikkarte. Vorher ging jedes Bild in voller Größe durch den
+            // Prozessor (1080p60: 500 MB/s) - jetzt nur das fertige kleine, bei gpuMode_ 2 gar keins mehr
+            vpre = QString("scale_d3d11=width=%1:height=%2:format=nv12").arg(out.width()).arg(out.height());
+            if (gpuMode_ == 1) vpre += ",hwdownload,format=nv12";
+            inputScaled = onGpu = true;
+        } else {
+            vpre = "hwdownload,format=bgra,";
+        }
     } else {
-        a << "-f" << "gdigrab" << "-framerate" << fps << "-draw_mouse" << "1" << "-offset_x"
+        a << "-f" << "gdigrab" << "-itsoffset" << "-" + clock << "-framerate" << fps << "-draw_mouse" << "1" << "-offset_x"
           << QString::number(mon.rect.x()) << "-offset_y" << QString::number(mon.rect.y()) << "-video_size"
           << QString("%1x%2").arg(mon.rect.width()).arg(mon.rect.height()) << "-i" << "desktop";
     }
@@ -532,7 +660,10 @@ QStringList Recorder::buildArgs(bool withAudio) {
     if (withAudio && (cfg_.systemAudio || !cfg_.mic.isEmpty())) {
         sysAudio_ = std::make_unique<SystemAudioPipe>();
         if (sysAudio_->prepare(cfg_.systemAudio, cfg_.mic, tuning())) {
-            a << inputQueue(1024) << "-f" << SystemAudioPipe::ffmpegFormat() << "-ar"
+            // Der Ton beginnt genau jetzt, auch wenn ffmpeg ihn erst später öffnet (bis dahin Stille)
+            const double t0 = sysAudio_->start() - clockBase_ + kAudioLead;
+            audioLead = true;
+            a << inputQueue(1024) << "-itsoffset" << QString::number(t0, 'f', 3) << "-f" << SystemAudioPipe::ffmpegFormat() << "-ar"
               << QString::number(SystemAudioPipe::rate()) << "-ac" << QString::number(SystemAudioPipe::channels()) << "-i"
               << sysAudio_->pipePath();
             ++audioInputs;
@@ -550,23 +681,8 @@ QStringList Recorder::buildArgs(bool withAudio) {
         micInput = 0;
     }
 #else
-    // Bild und Ton auf EINER Uhr: Alle Eingänge liefern Zeitstempel der Systemuhr (x11grab, PulseAudio, die
-    // Wayland-Bilder per use_wallclock). Ohne -copyts setzt ffmpeg jeden Eingang einzeln auf 0 - der Ton beginnt
-    // aber später als das Bild (er wird erst geöffnet, wenn das erste Bild da ist). Dann passten Ton und Bild im
-    // Puffer nicht zusammen, der Versatz war bei jedem Start anders, und ffmpeg drosselte das Bild bis auf wenige
-    // Bilder pro Sekunde, um die "vorauslaufende" Spur zu bremsen. Jetzt: gemeinsamer Nullpunkt (Start - 2 s, damit
-    // nichts negativ wird) für alle Eingänge.
-    const double clockSecs = QDateTime::currentMSecsSinceEpoch() / 1000.0 - 2.0;
-    const QString clock = QString::number(clockSecs, 'f', 3);
-    // ffmpeg 7+ (Scheduler) hält einen Eingang an, dessen Strom mehr als 0,1 s vor dem langsamsten liegt, und puffert
-    // ab ffmpeg 9 nur noch 2 Pakete je Eingang. Der Ton von PulseAudio/PipeWire kommt in 50-ms-Stücken und damit
-    // immer etwas später an als das Bild - ffmpeg bremste das Bild dann auf ~25 statt 60 fps. Deshalb tragen die
-    // Ton-Eingänge Zeitstempel, die um kAudioLead vorgezogen sind; nach dem Kodieren schiebt der Bitstream-Filter
-    // setts sie wieder zurück (der läuft erst nach dem Scheduler). Im Puffer passen Bild und Ton also wie vorher.
-    constexpr double kAudioLead = 0.3;
-    const QString aclock = QString::number(clockSecs - kAudioLead, 'f', 3);
-    bool pulseAudio = false;
-    a << "-copyts";
+    // Alle Linux-Quellen liefern Zeitstempel der Systemuhr (x11grab, PulseAudio, die Wayland-Bilder per use_wallclock)
+    const QString aclock = QString::number(clockBase_ - kAudioLead, 'f', 3);
     if (wayland_ && wayland_->isOpen()) {
         // Wayland: Rohbilder (NV12, schon in Zielgröße) kommen von GStreamer über stdin
         if (!wayland_->size().isEmpty()) native = wayland_->size();
@@ -589,25 +705,28 @@ QStringList Recorder::buildArgs(bool withAudio) {
         a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + aclock
           << "-i" << "@DEFAULT_MONITOR@";
         ++audioInputs;
-        pulseAudio = true;
+        audioLead = true;
     }
     if (withAudio && !cfg_.mic.isEmpty()) {
         a << inputQueue(1024) << "-f" << "pulse" << "-wallclock" << "1" << "-itsoffset" << "-" + aclock
           << "-i" << cfg_.mic;
         micInput = ++audioInputs;
-        pulseAudio = true;
+        audioLead = true;
     }
     // Ton lückenlos an seinen Zeitstempeln halten: Aussetzer (Ton-Server übergelaufen, Standby) mit Stille füllen,
     // Überlappungen kürzen - sonst verschiebt sich der Ton gegen das Bild. Beide Tonquellen beginnen beim selben
-    // Nullpunkt, damit amix sie richtig übereinanderlegt.
-    audioSync = optionalFilter("aresample=async=1:min_hard_comp=0.1:first_pts=0");
+    // Nullpunkt, damit amix sie richtig übereinanderlegt. Ab 30 ms Abweichung sofort, darunter unhörbar nachziehen (höchstens
+    // 0,5 % schneller/langsamer): Der erste Zeitstempel nach dem Öffnen ist oft ungenau, vorher blieb der Ton dann für die
+    // ganze Aufnahme bis zu 100 ms daneben.
+    audioSync = optionalFilter(QString("aresample=async=240:min_comp=0.005:min_hard_comp=0.03:first_pts=%1").arg(qint64(launchSecs * 48000)));
     if (!audioSync.isEmpty()) audioSync += ",";
 #endif
 
     // Video: skalieren + Pixelformat für den Encoder
     QString vf = vpre;
-    if (out != native && !inputScaled) vf += QString("scale=%1:%2:flags=bicubic,").arg(out.width()).arg(out.height());
-    vf += pixelFilter(encoder_);
+    if (out != native && !inputScaled) vf += QString("scale=%1:%2:flags=%3,").arg(out.width()).arg(out.height())
+                                                 .arg(cfg_.economy() ? "fast_bilinear" : "bicubic");
+    if (!onGpu) vf += pixelFilter(encoder_);
     QStringList fc = {QString("[0:v]%1[v]").arg(vf)};
     // macOS/Linux: Mikrofon (Rauschunterdrückung, Sperre, Lautstärke, stumm) und Systemton-Lautstärke als
     // ffmpeg-Filter. Unter Windows erledigt das alles der eigene Ton-Mischer (sysAudio_), dort nichts doppelt.
@@ -644,13 +763,17 @@ QStringList Recorder::buildArgs(bool withAudio) {
     // Nicht nur "freq=keyframe": AMF markiert die erzwungenen Keyframes nicht immer als solche, dann fehlten
     // SPS/PPS im Puffer, sobald der Anfang der Aufnahme herausgefallen ist ("non-existing PPS", leerer Clip).
     // Kostet nur ein paar KB pro Sekunde.
-    a << "-g" << gop << "-force_key_frames" << "expr:gte(t,n_forced*1)" << "-flags" << "+global_header" << "-bsf:v"
+    a << "-g" << gop << "-force_key_frames" << "expr:isnan(prev_forced_t)+gte(t,prev_forced_t+1)" << "-flags" << "+global_header" << "-bsf:v"
       << "dump_extra=freq=all";
     if (!amap.isEmpty()) a << "-c:a" << "aac" << "-b:a" << "160k" << "-ar" << "48000" << "-ac" << "2";
-#if defined(Q_OS_LINUX)
-    if (!amap.isEmpty() && pulseAudio) a << "-bsf:a" << QString("setts=ts=TS-%1/TB").arg(kAudioLead);
+    if (!amap.isEmpty() && audioLead) a << "-bsf:a" << QString("setts=ts=TS-%1/TB").arg(kAudioLead);
+#if defined(Q_OS_MAC)
+    a << "-output_ts_offset" << QString::number(launchSecs, 'f', 3);  // Bild und Ton kommen dort aus einer Quelle
+#else
+    Q_UNUSED(launchSecs);
 #endif
-    a << "-f" << "mpegts" << "-muxdelay" << "0" << "pipe:1";
+    // Ein Ton-Paket je Eintrag: der Clip kann dadurch auf 20 ms genau mit dem Bild anfangen
+    a << "-f" << "mpegts" << "-muxdelay" << "0" << "-pes_payload_size" << "0" << "pipe:1";
     return a;
 }
 
@@ -659,20 +782,24 @@ void Recorder::launch() {
 #if defined(Q_OS_LINUX)
     if (WaylandCapture::isWaylandSession() && !startWayland()) return;
 #endif
-    stopGst();
-    if (proc_) {
-        proc_->disconnect(this);
-        proc_->kill();
-        proc_->waitForFinished(1000);
-        proc_->deleteLater();
-    }
+    delete proc_;  // beendet das alte ffmpeg im Hintergrund
+    proc_ = nullptr;
     if (sysAudio_) sysAudio_->stop();
     sysAudio_.reset();
-    chunks_.clear();
-    total_ = 0;
     gotData_ = false;
     errTail_.clear();
     tsCarry_.clear();
+    // Der Puffer bleibt: Auch direkt nach einem Neustart lassen sich die Sekunden davor noch speichern
+    trimBuffer(clock_.elapsed());
+    if (chunks_.empty()) dropBuffer();
+    if (clockBase_ == 0) wallSkew_ = QDateTime::currentMSecsSinceEpoch() - clock_.elapsed();
+    if (clockBase_ == 0) clockBase_ = QDateTime::currentMSecsSinceEpoch() / 1000.0 - 2.0;
+    if (const qint64 cut = total_ % kTsPacket; cut && !chunks_.empty()) {  // angefangenes Paket des alten Laufs
+        chunks_.back().data.chop(std::min<qint64>(cut, chunks_.back().data.size()));
+        total_ = chunks_.back().off + chunks_.back().data.size();
+        if (total_ % kTsPacket) dropBuffer();
+    }
+    if (chunks_.empty()) total_ = 0;
     launchedAt_ = clock_.elapsed();
     lastVideo_ = -1;
     videoPts_ = audioPts_ = -1;
@@ -680,68 +807,64 @@ void Recorder::launch() {
 
     const bool withAudio = audioOk_ && (cfg_.systemAudio || !cfg_.mic.isEmpty());
     const QStringList args = withoutDropped(buildArgs(withAudio));
-    proc_ = new QProcess(this);
-    proc_->setProcessChannelMode(QProcess::SeparateChannels);
-    connect(proc_, &QProcess::readyReadStandardOutput, this, &Recorder::onOutput);
-    connect(proc_, &QProcess::readyReadStandardError, this, [this] {
-        errTail_ += proc_->readAllStandardError();
-        if (errTail_.size() > 4000) errTail_ = errTail_.right(4000);
-    });
-    connect(proc_, &QProcess::finished, this, &Recorder::onFinished);
-    connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) onFinished();
-    });
+    if (chunks_.empty()) segs_.clear();
+    while (!segs_.empty() && segs_.back().off >= total_) segs_.pop_back();  // Lauf ohne Daten
+    segs_.push_back({total_, streamFormat(), QByteArray()});
+    RecProcess::Job job;
+    job.program = ffmpegPath();
+    job.args = args;
+    // Mit Grafikkarten-Encoder braucht ffmpeg kaum Rechenzeit, die aber pünktlich - sonst fehlen Bilder, sobald ein Spiel
+    // alle Kerne auslastet. x264 rechnet viel und soll dem Spiel nichts wegnehmen.
+    job.priority = encoder_ == "libx264" ? ProcPriority::Normal : ProcPriority::Recording;
+    bool wayland = false;
 #if defined(Q_OS_LINUX)
     if (wayland_ && wayland_->isOpen()) {
-        gst_ = new QProcess(this);
-        gst_->setStandardOutputProcess(proc_);  // GStreamer-stdout -> ffmpeg-stdin
-        connect(gst_, &QProcess::readyReadStandardError, this, [this] {
-            errTail_ += gst_->readAllStandardError();
-            if (errTail_.size() > 4000) errTail_ = errTail_.right(4000);
-        });
-    }
-#endif
-    if (sysAudio_) sysAudio_->start();
-    runTime_.start();
-    proc_->start(ffmpegPath(), args);
-    appLog(QString("record: start %1, %2x%3 -> %4x%5 @ %6 fps, %7%8").arg(gst_ ? "Wayland" : "screen")
-               .arg(native_.width()).arg(native_.height()).arg(captureSize(cfg_, native_).width())
-               .arg(captureSize(cfg_, native_).height()).arg(cfg_.fps).arg(encoder_ == "libx264" && (cfg_.economy() || x264Fast_) ? "libx264 ultrafast" : encoder_,
-                                  withAudio ? ", with sound" : ""));
-#if defined(Q_OS_LINUX)
-    if (gst_) {
         // Jeder GStreamer-Start bekommt eine eigene PipeWire-Verbindung (die alte gehörte dem beendeten Prozess)
-        const int fd = wayland_->openRemote();
-        if (fd < 0) {
+        job.feederFd = wayland_->openRemote();
+        if (job.feederFd < 0) {
             wayland_->close();  // neue Freigabe-Sitzung holen (mit gemerkter Wahl ohne Dialog)
             retry_.start(std::min(15000, 1000 * ++fails_));
-        } else {
-            gst_->start(QStandardPaths::findExecutable("gst-launch-1.0"), wayland_->gstArgs(fd, waylandOut_, cfg_.fps));
-            ::close(fd);  // GStreamer hat sie geerbt; endet es, schließt sich die Verbindung mit
+            return;
         }
+        job.feeder = QStandardPaths::findExecutable("gst-launch-1.0");
+        job.feederArgs = wayland_->gstArgs(job.feederFd, waylandOut_, cfg_.fps);
+        wayland = true;
     }
 #endif
+    runTime_.start();
+    proc_ = new RecProcess(job, clock_, this);
+    connect(proc_, &RecProcess::output, this, &Recorder::onOutput);
+    connect(proc_, &RecProcess::errorText, this, [this](const QByteArray& t) {
+        errTail_ += t;
+        if (errTail_.size() > 4000) errTail_ = errTail_.right(4000);
+    });
+    connect(proc_, &RecProcess::finished, this, &Recorder::onFinished);
+    appLog(QString("record: start %1, %2x%3 -> %4x%5 @ %6 fps, %7%8%9").arg(wayland ? "Wayland" : "screen")
+               .arg(native_.width()).arg(native_.height()).arg(captureSize(cfg_, native_).width())
+               .arg(captureSize(cfg_, native_).height()).arg(cfg_.fps)
+               .arg(encoder_ == "libx264" && (cfg_.economy() || x264Fast_) ? "libx264 ultrafast" : encoder_,
+                    gpuMode_ == 2 ? " (all on the graphics card)" : gpuMode_ == 1 ? " (scaled on the graphics card)" : "",
+                    withAudio ? ", with sound" : ""));
     emit stateChanged();
 }
 
-void Recorder::onOutput() {
-    const QByteArray data = proc_->readAllStandardOutput();
+void Recorder::onOutput(const QByteArray& data, qint64 now) {
     if (data.isEmpty()) return;
-    const qint64 now = clock_.elapsed();
     if (!gotData_) {
         gotData_ = true;
         fails_ = 0;
         emit stateChanged();
     }
-    if (chunks_.empty() || now - chunks_.back().t > 250 || chunks_.back().data.size() > (4 << 20))
-        chunks_.push_back({now, total_, data});
-    else
-        chunks_.back().data.append(data);
-    total_ += data.size();
     scanVideo(data, now);
-    // Alles verwerfen, was älter ist als Cliplänge + Reserve
-    const qint64 keepFrom = now - qint64(cfg_.clipSeconds + 6) * 1000;
-    while (chunks_.size() > 1 && chunks_[1].t < keepFrom) chunks_.pop_front();
+    if (chunks_.empty() || now - chunks_.back().t > 250 || chunks_.back().data.size() > (4 << 20)) {
+        // Beim Anhängen reserviert Qt bis zum Doppelten: fertige Stücke auf ihre echte Größe bringen
+        if (!chunks_.empty()) chunks_.back().data.squeeze();
+        chunks_.push_back({now, total_, data});
+    } else {
+        chunks_.back().data.append(data);
+    }
+    total_ += data.size();
+    trimBuffer(now);
 }
 
 // Merkt sich, wann zuletzt ein Videobild im Strom war. Die TS-Pakete liegen ab Stream-Beginn auf 188er-Grenzen;
@@ -750,24 +873,33 @@ void Recorder::scanVideo(const QByteArray& data, qint64 now) {
     const auto* p = reinterpret_cast<const uchar*>(data.constData());
     const qint64 n = data.size();
     qint64 i = 0;
+    const qint64 carried = tsCarry_.size();
     if (!tsCarry_.isEmpty()) {
         i = std::min<qint64>(kTsPacket - tsCarry_.size(), n);
         tsCarry_.append(data.constData(), i);
         if (tsCarry_.size() < kTsPacket) return;
-        notePes(reinterpret_cast<const uchar*>(tsCarry_.constData()), now);
+        notePes(reinterpret_cast<const uchar*>(tsCarry_.constData()), total_ - carried, now);
         tsCarry_.clear();
     }
-    for (; i + kTsPacket <= n; i += kTsPacket) notePes(p + i, now);
+    for (; i + kTsPacket <= n; i += kTsPacket) notePes(p + i, total_ + i, now);
     if (i < n) tsCarry_.append(data.constData() + i, n - i);
 }
 
-void Recorder::notePes(const uchar* packet, qint64 now) {
+void Recorder::notePes(const uchar* packet, qint64 off, qint64 now) {
     qint64 pts = -1;
+    const int pid = (packet[1] & 0x1f) << 8 | packet[2];
+    if ((pid == 0 || pid == 0x1000) && packet[0] == 0x47 && !segs_.empty() && segs_.back().psi.size() < 2 * kTsPacket) {
+        // PAT und PMT (je ein Paket, bei ffmpeg immer PID 0 und 0x1000): ohne sie ist ein Ausschnitt nicht lesbar
+        QByteArray& psi = segs_.back().psi;
+        if (psi.size() == (pid == 0 ? 0 : kTsPacket)) psi.append(reinterpret_cast<const char*>(packet), kTsPacket);
+        return;
+    }
     const int sid = pesStart(packet, &pts);
     if ((sid & 0xF0) == 0xE0) {
         lastVideo_ = now;
         ++fpsFrames_;  // ein PES-Paket = ein Bild
         if (pts >= 0) videoPts_ = pts;
+        if (pts >= 0 && keyStart(packet)) keys_.push_back({off, pts});
     } else if (sid >= 0xC0 && sid <= 0xDF && pts >= 0) {
         audioPts_ = pts;
     }
@@ -780,23 +912,29 @@ double Recorder::avGap() const { return videoPts_ >= 0 && audioPts_ >= 0 ? ptsGa
 // wenn Windows den Zugriff entzieht (Vollbild-/Auflösungswechsel im Spiel, UAC, Sperrbildschirm). Dann endet nur
 // der Bildstrom, der Ton läuft weiter und jeder Clip scheitert. Neu starten holt das Bild zurück.
 void Recorder::checkStall() {
-#if defined(Q_OS_LINUX)
     // Standby oder Uhr verstellt: Die Systemuhr springt gegenüber der durchlaufenden Uhr. Bild und Ton tragen
     // Zeitstempel der Systemuhr und fangen sich danach unterschiedlich schnell - lieber neu starten.
     const qint64 skew = QDateTime::currentMSecsSinceEpoch() - clock_.elapsed();
-    const bool jumped = std::abs(skew - wallSkew_) > 5000;
-    if (jumped) appLog(QString("record: system clock jumped by %1 s (standby?)").arg((skew - wallSkew_) / 1000));
-    wallSkew_ = skew;
+#if defined(Q_OS_WIN)
+    // Hier läuft der Ton auf der durchlaufenden Uhr: auch kleine Abweichungen seit dem Start zählen
+    const bool jumped = std::abs(skew - wallSkew_) > 150;
+#else
+    const bool jumped = std::abs(skew - wallSkew_) > 1000;
+    if (!jumped) wallSkew_ = skew;
 #endif
-    if (!wanted_ || !proc_ || proc_->state() != QProcess::Running) return;
+    if (jumped) {
+        appLog(QString("record: system clock jumped by %1 s (standby?)").arg((skew - wallSkew_) / 1000.0, 0, 'f', 1));
+        wallSkew_ = skew;
+    }
+    if (jumped) dropBuffer();  // die alten Zeitstempel passen nicht mehr dazu
+    if (!wanted_ || !proc_ || !proc_->running()) return;
     const qint64 now = clock_.elapsed();
-#if defined(Q_OS_LINUX)
     if (jumped) {
         launch();
         return;
     }
-    // Bild und Ton laufen im Puffer auseinander (sollte mit der gemeinsamen Uhr nicht mehr vorkommen): Clips
-    // hätten Ton und Bild zeitversetzt. Hält das ein paar Sekunden an, neu starten (höchstens alle 2 Minuten).
+    // Bild oder Ton bleibt im Puffer zurück (ffmpeg kommt mit einem von beiden nicht nach). Hält das ein paar Sekunden an,
+    // neu starten (höchstens alle 2 Minuten).
     const double gap = avGap();
     gapSecs_ = std::abs(gap) > 3.0 ? gapSecs_ + 1 : 0;
     if (gapSecs_ >= 5 && (lastGapRestart_ < 0 || now - lastGapRestart_ > 120000)) {
@@ -805,7 +943,6 @@ void Recorder::checkStall() {
         launch();
         return;
     }
-#endif
     if (checkFrameRate(now)) return;  // hat die Aufnahme gerade selbst neu gestartet
     const bool hadVideo = lastVideo_ >= launchedAt_;
     if (hadVideo) noFrameStarts_ = 0;
@@ -858,7 +995,7 @@ bool Recorder::checkFrameRate(qint64 now) {
                    .arg(slow ? ", TOO SLOW" : ""));
     }
     if (slowWindows_ < 2) return false;
-    // Software-Encoder zu langsam: erst selbst auf die schnellste Stufe gehen (kostet einmal den Puffer)
+    // Software-Encoder zu langsam: erst selbst auf die schnellste Stufe gehen
     if (encoder_ == "libx264" && !cfg_.economy() && !x264Fast_) {
         x264Fast_ = true;
         slowWindows_ = 0;
@@ -879,15 +1016,15 @@ bool Recorder::checkFrameRate(qint64 now) {
     return false;
 }
 
-void Recorder::onFinished() {
+void Recorder::onFinished(int code) {
     if (!proc_) return;
     const bool quick = runTime_.elapsed() < 5000;
     const QString err = QString::fromUtf8(errTail_).trimmed();
     appLog(QString("record: ffmpeg ended after %1 s (exit %2)%3").arg(runTime_.elapsed() / 1000)
-               .arg(proc_->exitCode()).arg(err.isEmpty() ? QString() : ": " + err.right(300).simplified()));
+               .arg(code).arg(err.isEmpty() ? QString() : ": " + err.right(300).simplified()));
+    const bool hadData = gotData_;
     proc_->deleteLater();
     proc_ = nullptr;
-    stopGst();
     if (sysAudio_) sysAudio_->stop();
     sysAudio_.reset();
     gotData_ = false;
@@ -901,6 +1038,15 @@ void Recorder::onFinished() {
         return;
     }
     fails_ = quick ? fails_ + 1 : 1;
+    // Die Abkürzung über die Grafikkarte klappt mit diesem Bildschirm nicht (z. B. Laptop mit zwei Grafikkarten): eine
+    // Stufe zurück, der Encoder selbst ist damit noch nicht schuld
+    if (quick && !hadData && gpuMode_ > 0 && !forceGdi_) {
+        --gpuMode_;
+        fails_ = 0;
+        appLog(QString("record: recording entirely on the graphics card does not work here, trying mode %1").arg(gpuMode_));
+        retry_.start(200);
+        return;
+    }
 #if defined(Q_OS_LINUX)
     // Freigabe widerrufen / PipeWire-Strom weg: beim nächsten Versuch eine neue Sitzung holen
     if (quick && fails_ >= 2 && wayland_) wayland_->close();
@@ -940,6 +1086,11 @@ bool Recorder::fallBack(const QString& err) {
     auto useGdi = [&] {
 #if defined(Q_OS_WIN)
         if (forceGdi_ || findMonitor(cfg_.monitor).ddaIndex < 0) return false;
+        if (ddaClock_) {  // erst ohne den Zeitstempel-Filter: GDI ist viel langsamer
+            ddaClock_ = false;
+            appLog("record: desktop duplication failed, trying it without the clock filter");
+            return true;
+        }
         forceGdi_ = true;
         appLog("record: desktop duplication (ddagrab) does not work here, recording with GDI instead");
         return true;
@@ -954,6 +1105,7 @@ bool Recorder::fallBack(const QString& err) {
         const QString next = chain_.value(0, "libx264");
         appLog(QString("record: encoder %1 does not work here, using %2 instead").arg(encoder_, next));
         encoder_ = next;
+        gpuMode_ = 0;
         return true;
     };
     return encoderFault ? useSoftware() || useGdi() : useGdi() || useSoftware();
@@ -961,157 +1113,119 @@ bool Recorder::fallBack(const QString& err) {
 
 void Recorder::saveClip(const ClipButton& wanted) {
     const ClipButton button = cfg_.effective(wanted);  // Sparsam: nie mehr als aufgenommen wird
+    if (chunks_.empty() || keys_.empty()) {
+        emit clipSaved(QString(), false, L("Nothing recorded yet."));
+        return;
+    }
+    // Encoder und Ton brauchen einen Moment: warten, bis der Augenblick des Tastendrucks im Puffer angekommen ist
+    // (höchstens 1,5 s) - vorher fehlte das Letzte, und der Ton war kürzer als das Bild
+    const qint64 press = ptsNow();
+    auto* wait = new QTimer(this);
+    const qint64 since = clock_.elapsed();
+    const double base = clockBase_;
+    connect(wait, &QTimer::timeout, this, [this, wait, button, press, since, base] {
+        const bool there = videoPts_ >= 0 && ptsGap(videoPts_, press) >= 0 && (audioPts_ < 0 || ptsGap(audioPts_, press) >= -0.03);
+        const bool live = proc_ && proc_->running();
+        if (live && !there && clock_.elapsed() - since < 1500) return;
+        wait->stop();
+        wait->deleteLater();
+        if (base != clockBase_) emit clipSaved(QString(), false, L("Nothing recorded yet."));
+        else doSave(button, press);
+    });
+    wait->start(20);
+}
+
+void Recorder::doSave(const ClipButton& button, qint64 press) {
+    if (chunks_.empty() || keys_.empty()) {
+        emit clipSaved(QString(), false, L("Nothing recorded yet."));
+        return;
+    }
     // Nie mehr als aufgenommen wird (die Aufnahme hält die Länge des längsten Knopfs)
     const int secs = std::clamp(button.seconds, 1, cfg_.clipSeconds);
-    // Ohne ein einziges Bild seit dem (Neu-)Start wird ffmpeg den Clip nicht schreiben können
-    if (chunks_.empty() || total_ < kTsPacket * 50 || lastVideo_ < launchedAt_) {
-        emit clipSaved(QString(), false, L("Nothing recorded yet."));
-        return;
-    }
-    // Ausschnitt: Cliplänge + 3 s Reserve (ffmpeg schneidet später genau auf die Länge)
-    const qint64 from = clock_.elapsed() - qint64(secs + 3) * 1000;
-    size_t first = 0;
-    while (first + 1 < chunks_.size() && chunks_[first].t < from) ++first;
-    const qint64 start = (chunks_[first].off + kTsPacket - 1) / kTsPacket * kTsPacket;
-    const qint64 end = total_ / kTsPacket * kTsPacket;
-    if (end - start < kTsPacket * 50) {
-        emit clipSaved(QString(), false, L("Nothing recorded yet."));
-        return;
+    // Los geht es beim letzten Keyframe vor dem gewünschten Anfang: der Clip ist nie zu kurz, höchstens 1 s länger
+    size_t k = 0;
+    while (k + 1 < keys_.size() && ptsGap(press, keys_[k + 1].pts) >= secs) ++k;
+    const Key key = keys_[k];
+
+    ClipJob job;
+    job.secs = secs;
+    job.wantAudio = (cfg_.systemAudio && systemAudioSupported()) || !cfg_.mic.isEmpty();
+    // Aus welchen Aufnahme-Abschnitten kommt der Clip, und passen sie ohne Umrechnen zusammen?
+    size_t s = 0;
+    while (s + 1 < segs_.size() && segs_[s + 1].off <= key.off) ++s;
+    const QByteArray psi = segs_[s].psi;
+    for (size_t i = s + 1; i < segs_.size(); ++i) {
+        if (segs_[i].off >= total_) break;
+        job.joined = true;
+        if (segs_[i].format != segs_[s].format) job.canCopy = false;
     }
 
-    auto* tmp = new QTemporaryFile(QDir::temp().filePath("clipline-XXXXXX.ts"), this);
-    if (!tmp->open()) {
-        delete tmp;
-        emit clipSaved(QString(), false, L("Could not save the clip."));
-        return;
+    // Daten ab dem Keyframe. Ton, der davor anfängt, fällt weg: Beginnen die Spuren verschieden, gleichen Player das zwar
+    // aus, Schnittprogramme und manche Handys aber nicht - dort war der Ton dann bis zu 1 s versetzt.
+    const qint64 end = total_ / kTsPacket * kTsPacket;
+    QByteArray head;
+    size_t c = 0;
+    while (c + 1 < chunks_.size() && chunks_[c + 1].off <= key.off) ++c;
+    qint64 pos = key.off;  // bis hierhin gelesen (immer auf einer Paketgrenze)
+    QByteArray kept = psi;
+    bool audioStarted = false;
+    int audioPid = -1;
+    for (; c < chunks_.size() && !audioStarted && ptsGap(press, key.pts) >= 0; ++c) {
+        head += chunks_[c].data.mid(std::max<qint64>(0, pos + head.size() - chunks_[c].off));
+        qsizetype i = 0;
+        for (; i + kTsPacket <= head.size(); i += kTsPacket) {
+            const auto* p = reinterpret_cast<const uchar*>(head.constData()) + i;
+            const int pid = (p[1] & 0x1f) << 8 | p[2];
+            qint64 pts = -1;
+            const int sid = pesStart(p, &pts);
+            if (sid >= 0xC0 && sid <= 0xDF) {
+                audioPid = pid;
+                if (pts >= 0 && ptsGap(pts, key.pts) >= -0.001) audioStarted = true;
+            }
+            if (audioStarted) break;
+            if (pid != audioPid && !(sid == 0 && pid == 0x101 && audioPid < 0)) kept.append(head.constData() + i, kTsPacket);
+        }
+        pos += i;
+        head.remove(0, i);
+        // Kein Ton in den ersten Sekunden: alles behalten wie es ist
+        if (pos - key.off > qint64(8) << 20) break;
     }
-    bool written = true;
-    for (size_t i = first; i < chunks_.size(); ++i) {
-        const Chunk& c = chunks_[i];
-        const qint64 a = std::max(start, c.off), b = std::min(end, c.off + qint64(c.data.size()));
-        if (b > a && tmp->write(c.data.constData() + (a - c.off), b - a) != b - a) written = false;
-    }
-    written = tmp->flush() && written;
-    tmp->close();
-    if (!written) {  // z. B. Systemlaufwerk voll
-        delete tmp;
-        emit clipSaved(QString(), false, L("Could not save the clip."));
-        return;
+    job.data << kept;
+    // Rest unverändert übernehmen (die Stücke werden nicht kopiert, Qt teilt sie sich)
+    for (const Chunk& ch : chunks_) {
+        const qint64 a = std::max(pos, ch.off), b = std::min(end, ch.off + qint64(ch.data.size()));
+        if (b <= a) continue;
+        job.data << (a == ch.off && b == ch.off + ch.data.size() ? ch.data : ch.data.mid(a - ch.off, b - a));
     }
 
     QDir().mkpath(cfg_.clipsDir);
     const QString base = "Clip " + QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss");
     QString out = QDir(cfg_.clipsDir).filePath(base + ".mp4");
-    for (int n = 2; QFileInfo::exists(out); ++n) out = QDir(cfg_.clipsDir).filePath(QString("%1 (%2).mp4").arg(base).arg(n));
+    for (int n = 2; QFileInfo::exists(out) || saving_.contains(out); ++n)
+        out = QDir(cfg_.clipsDir).filePath(QString("%1 (%2).mp4").arg(base).arg(n));
+    job.out = out;
 
-    const bool wantAudio = (cfg_.systemAudio && systemAudioSupported()) || !cfg_.mic.isEmpty();
-
-    // Weniger Auflösung, Bildrate oder Qualität als die Aufnahme: neu kodieren, sonst nur umpacken
+    // Weniger Auflösung, Bildrate oder Qualität als die Aufnahme: neu kodieren, sonst nur umpacken. Auch nötig, wenn die
+    // Aufnahme mittendrin auf andere Einstellungen gewechselt hat.
     const Config target = cfg_.withButton(button);
     const QSize outSize = captureSize(target, native_);
-    const bool reencode = outSize != captureSize(cfg_, native_) || button.fps < cfg_.fps || button.quality < cfg_.quality;
-    if (!reencode) return copyClip(tmp, out, secs, wantAudio);
-    QStringList args = {"-hide_banner", "-loglevel", "error", "-y"};
-    args << hwDeviceArgs(encoder_) << "-probesize" << "32M" << "-sseof" << QString("-%1").arg(secs) << "-i" << tmp->fileName()
-         << "-map" << "0:v:0" << "-map" << "0:a?" << "-vf"
-         << QString("scale=%1:%2:flags=bicubic,fps=%3,%4").arg(outSize.width()).arg(outSize.height())
-                .arg(std::min(button.fps, cfg_.fps)).arg(pixelFilter(encoder_));
-    args << encoderArgs(encoder_, qint64(videoBitrate(target, native_)), false, cfg_.economy() || x264Fast_);
-    args << "-g" << QString::number(std::min(button.fps, cfg_.fps)) << "-c:a" << "copy" << "-avoid_negative_ts" << "make_zero"
-         << "-movflags" << "+faststart" << out;
-    runFfmpeg(args, [this, tmp, out, secs, wantAudio](bool ok, const QByteArray&, const QString&) {
-        if (ok && QFileInfo(out).size() > 1024) {
-            tmp->deleteLater();
-            verifyClip(out, secs, wantAudio);
-            return;
-        }
-        // Umrechnen ging schief (z. B. Encoder belegt): dann lieber in Aufnahmequalität speichern als gar nicht
-        QFile::remove(out);
-        copyClip(tmp, out, secs, wantAudio);
-    });
-}
-
-// Ausschnitt ohne Neukodierung in eine MP4 umpacken (genau die letzten secs Sekunden)
-void Recorder::copyClip(QTemporaryFile* tmp, const QString& out, int secs, bool wantAudio) {
-    const QString tsPath = tmp->fileName();
-    runFfmpeg({"-hide_banner", "-loglevel", "error", "-y", "-probesize", "32M", "-sseof", QString("-%1").arg(secs), "-i", tsPath,
-               "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out},
-              [this, tmp, out, tsPath, secs, wantAudio](bool ok, const QByteArray&, const QString& err) {
-        if (ok && QFileInfo(out).size() > 1024) {
-            tmp->deleteLater();
-            verifyClip(out, secs, wantAudio);
-            return;
-        }
-        // Fallback: ohne Suchen am Ende einfach alles umpacken
-        QFile::remove(out);
-        runFfmpeg({"-hide_banner", "-loglevel", "error", "-y", "-probesize", "32M", "-i", tsPath, "-map", "0", "-c", "copy",
-                   "-movflags", "+faststart", out},
-                  [this, tmp, out, err, secs, wantAudio](bool ok2, const QByteArray&, const QString&) {
-            tmp->deleteLater();
-            if (ok2 && QFileInfo(out).size() > 1024) {
-                verifyClip(out, secs, wantAudio);
-                return;
-            }
-            QFile::remove(out);  // keine leere/kaputte Datei im Clip-Ordner liegen lassen
-            emit clipSaved(QString(), false, err.isEmpty() ? L("Could not save the clip.") : err);
-        });
-    });
-}
-
-// ffmpeg im Hintergrund ausführen. done kommt genau einmal - auch wenn ffmpeg gar nicht startet oder hängt
-// (dann nach 3 Minuten beendet), damit ein Speichern nie still im Nichts endet.
-void Recorder::runFfmpeg(const QStringList& args, std::function<void(bool, const QByteArray&, const QString&)> done) {
-    auto* p = new QProcess(this);
-    auto finish = [p, done](bool ok) {
-        if (p->property("done").toBool()) return;
-        p->setProperty("done", true);
-        const QByteArray out = p->readAllStandardOutput();
-        const QString err = QString::fromUtf8(p->readAllStandardError()).trimmed();
-        p->deleteLater();
-        done(ok, out, err);
-    };
-    connect(p, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) { finish(st == QProcess::NormalExit && code == 0); });
-    connect(p, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) finish(false);
-    });
-    QTimer::singleShot(180000, p, [p] { p->kill(); });
-    p->start(ffmpegPath(), withoutDropped(args));
-}
-
-// Was einem gespeicherten Clip fehlt, leer = vollständig. framecrc listet jedes Videopaket mit Zeitstempel:
-// "#tb 0: 1/15360", dann "0, dts, pts, duration, size, hash".
-static QString clipProblem(bool ok, const QByteArray& crc, const QString& info, int secs, bool wantAudio) {
-    double tb = 0;
-    std::vector<qint64> pts;
-    qint64 lastDur = 0;
-    for (const QByteArray& line : crc.split('\n')) {
-        if (line.startsWith("#tb 0:")) {
-            const QList<QByteArray> f = line.mid(6).trimmed().split('/');
-            if (f.size() == 2 && f[1].toLongLong() > 0) tb = f[0].toDouble() / f[1].toDouble();
-        } else if (!line.startsWith('#')) {
-            const QList<QByteArray> f = line.split(',');
-            if (f.size() >= 4) {
-                pts.push_back(f[2].trimmed().toLongLong());
-                lastDur = f[3].trimmed().toLongLong();
-            }
-        }
+    if (!job.canCopy || outSize != captureSize(cfg_, native_) || button.fps < cfg_.fps || button.quality < cfg_.quality) {
+        const int fps = std::min(button.fps, cfg_.fps);
+        job.skip = std::max(0.0, ptsGap(press, key.pts) - secs);
+        job.before = hwDeviceArgs(encoder_);
+        job.video = QStringList{"-vf", QString("scale=%1:%2:flags=bicubic,fps=%3,%4").arg(outSize.width()).arg(outSize.height())
+                                           .arg(fps).arg(pixelFilter(encoder_))} +
+                    encoderArgs(encoder_, qint64(videoBitrate(target, native_)), false, cfg_.economy() || x264Fast_) +
+                    QStringList{"-g", QString::number(fps)};
     }
-    if (!ok || pts.empty() || tb <= 0) return L("The clip has no picture.");
-    // Zeit mit Bild: Abstände bis 0,5 s zählen, größere Lücken (eingefrorenes/fehlendes Bild) nicht
-    std::sort(pts.begin(), pts.end());
-    double covered = lastDur * tb;
-    for (size_t i = 1; i < pts.size(); ++i) covered += std::min(0.5, (pts[i] - pts[i - 1]) * tb);
-    QStringList problems;
-    if (covered < secs - 1.5)
-        problems << L("Only %1 of %2 were recorded.").arg(fmtDuration(std::max(0, int(covered))), fmtDuration(secs));
-    if (wantAudio && !info.contains("Audio:")) problems << L("The clip has no sound.");
-    return problems.join(' ');
-}
-
-// Gespeicherten Clip nachprüfen: Bild über die ganze Länge, keine Lücken, Ton falls eingestellt
-void Recorder::verifyClip(const QString& out, int secs, bool wantAudio) {
-    runFfmpeg({"-hide_banner", "-nostats", "-i", out, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"},
-              [this, out, secs, wantAudio](bool ok, const QByteArray& crc, const QString& info) {
-        emit clipSaved(out, true, clipProblem(ok, crc, info, secs, wantAudio));
+    saving_.insert(out);
+    QPointer<Recorder> self(this);
+    runWorker([self, job] {
+        const ClipJob::Result r = job.run();
+        QMetaObject::invokeMethod(qApp, [self, job, r] {
+            if (!self) return;
+            self->saving_.remove(job.out);
+            emit self->clipSaved(r.ok ? job.out : QString(), r.ok, r.note);
+        }, Qt::QueuedConnection);
     });
 }

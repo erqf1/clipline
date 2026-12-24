@@ -5,10 +5,13 @@
 #include <QLabel>
 #include <QListView>
 #include <QProcess>
+#include <QProgressBar>
+#include <QSettings>
 #include <QPushButton>
 #include <QStandardItemModel>
 #include <QTimer>
 #include <QWidget>
+#include <memory>
 
 // Vorschaubilder + Dauer der Clips, auf der Platte zwischengespeichert
 class ThumbCache : public QObject {
@@ -21,6 +24,7 @@ public:
         bool pending = false;
     };
     const Info& get(const QString& path);
+    void forget(const QString& path) { cache_.remove(path); }  // Datei hat sich geändert
 
 signals:
     void ready(const QString& path);
@@ -28,7 +32,9 @@ signals:
 private:
     QString key(const QString& path) const;
     void next();
+    void shrinkCache();
     QString dir_;
+    std::unique_ptr<QSettings> index_;  // Dauer der Clips
     QHash<QString, Info> cache_;
     QStringList queue_;
     QProcess* proc_ = nullptr;
@@ -59,6 +65,7 @@ protected:
 private:
     void openClip(const QString& path);
     void contextMenu(const QPoint& pos);
+    void updateShrink();
     QString selected() const;
 
     Controller* ctl_;
@@ -68,5 +75,7 @@ private:
     QFileSystemWatcher watcher_;
     QTimer reloadTimer_, statusTimer_, spinTimer_;
     OpeningHint opening_;
+    QWidget* shrinkBox_ = nullptr;  // "Wird für Discord verkleinert…" mit Balken und Abbrechen
+    QProgressBar* shrinkBar_ = nullptr;
     QLabel *status_, *folder_, *count_, *empty_;
 };

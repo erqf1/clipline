@@ -74,6 +74,26 @@ jobs:
         run: |
           for f in "$RUNNER_TEMP"/weak/*.log; do echo "===== $f"; tail -n 40 "$f"; done
 
+  avsync:
+    # Bild/Ton-Versatz im fertigen Clip messen: in Ruhe, überlastet, langer Clip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev libx11-dev libgl1-mesa-dev cmake ninja-build ffmpeg dbus dbus-x11 xvfb \
+            python3-xlib python3-numpy pulseaudio pulseaudio-utils
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Sound timeline of the Windows mixer (drift, stalls, bad timestamps)
+        run: g++ -std=c++17 -O2 -Isrc tests/timeline_test.cpp -o timeline_test && ./timeline_test
+      - name: Picture and sound in sync
+        run: bash tests/linux/avsync.sh build/clipline "$RUNNER_TEMP/av"
+
   arch-ffmpeg:
     # Neuestes ffmpeg (Arch, ffmpeg 9): echter Clip unter X11 mit Systemton über PipeWire, per ffprobe geprüft
     runs-on: ubuntu-latest
@@ -83,7 +103,7 @@ jobs:
       - name: Dependencies
         run: |
           pacman -Syu --noconfirm --needed base-devel git cmake ninja qt6-base libx11 ffmpeg dbus xorg-server-xvfb \
-            xorg-xsetroot pipewire pipewire-pulse wireplumber libpulse
+            xorg-xsetroot pipewire pipewire-pulse wireplumber libpulse python-xlib python-numpy
       - uses: actions/checkout@v4
       - name: Build
         run: |
@@ -94,6 +114,9 @@ jobs:
           useradd -m tester
           chmod -R a+rX "$GITHUB_WORKSPACE"
           su tester -c "bash '$GITHUB_WORKSPACE/tests/linux/arch-record.sh' '$GITHUB_WORKSPACE/build/clipline' /tmp/rec"
+      - name: Picture and sound in sync (ffmpeg 9)
+        if: always()
+        run: su tester -c "bash '$GITHUB_WORKSPACE/tests/linux/avsync.sh' '$GITHUB_WORKSPACE/build/clipline' /tmp/av"
 
   siteshots:
     # Website-Bilder unsichtbar (offscreen) erzeugen: prüft, dass alle Fenster ohne Bildschirm aufgehen

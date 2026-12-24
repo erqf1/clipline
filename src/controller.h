@@ -1,5 +1,6 @@
 #pragma once
 #include <QAction>
+#include <QElapsedTimer>
 #include <QLocalServer>
 #include <QMenu>
 #include <QPointer>
@@ -9,6 +10,7 @@
 #include "config.h"
 #include "platform.h"
 #include "recorder.h"
+#include "shrink.h"
 #include "updater.h"
 
 class GalleryWindow;
@@ -25,6 +27,7 @@ public:
     bool listen();  // Einzelinstanz: nimmt Befehle von weiteren Starts entgegen
     void applySettings(const Config& c) { applyConfig(c, false); }  // wie "Speichern" im Einstellungsfenster
     GalleryWindow* gallery() const { return gallery_; }
+    Shrinker& shrinker() { return shrinker_; }  // Clip für Discord verkleinern
     static inline bool noRecord = false;  // Selbsttest: nur Fenster rendern
     static inline bool quiet = false;  // Selbsttest: kein Tray, kein Hotkey, nichts speichern
 
@@ -63,6 +66,8 @@ private:
     Config cfg_;
     std::vector<std::pair<QString, std::unique_ptr<Recorder>>> recs_;
     bool paused_ = false;
+    QElapsedTimer upSince_;
+    int keyRetries_ = 0;
     GlobalHotkey hotkey_, muteHotkey_;
     std::vector<std::unique_ptr<GlobalHotkey>> extraKeys_;  // Clip-Knopf 2, 3, …
     QMenu menu_;  // vor tray_: muss länger leben als das Tray-Symbol
@@ -70,6 +75,7 @@ private:
     QAction *actSave_, *actPause_, *actMute_;
     QList<QAction*> extraActs_;  // "Clip 2 speichern" … im Tray-Menü
     QPointer<GalleryWindow> gallery_;
+    Shrinker shrinker_;
     QLocalServer server_;
     bool toldBackground_ = false, hotkeyOk_ = true, settingsOpen_ = false;
     QString lastClip_;

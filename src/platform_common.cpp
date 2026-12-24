@@ -136,7 +136,7 @@ SystemAudioPipe::~SystemAudioPipe() = default;
 bool SystemAudioPipe::prepare(bool, const QString&, const MicTuning&) { return false; }
 void SystemAudioPipe::setTuning(const MicTuning&) {}
 QString SystemAudioPipe::pipePath() const { return QString(); }
-void SystemAudioPipe::start() {}
+double SystemAudioPipe::start() { return 0; }
 void SystemAudioPipe::stop() {}
 
 struct MicLevelMeter::Impl {};
@@ -234,4 +234,8 @@ void playErrorSound() {
 
 #ifndef Q_OS_LINUX
 bool desktopNotify(const QString&, const QString&, int, bool) { return false; }  // Windows/macOS: Tray-Hinweise
+#endif
+
+#ifndef Q_OS_WIN
+int userIdleSeconds() { return -1; }
 #endif

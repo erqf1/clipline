@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Clipline VERSION 1.11.0 LANGUAGES C CXX)
+project(Clipline VERSION 1.12.0 LANGUAGES C CXX)
 if(WIN32)
     enable_language(RC)
 endif()
@@ -32,6 +32,10 @@ set(CLIPLINE_SOURCES
     src/look.h src/look.cpp
     src/platform.h src/platform_common.cpp
     src/recorder.h src/recorder.cpp
+    src/recproc.h src/recproc.cpp
+    src/clipjob.h src/clipjob.cpp
+    src/avtimeline.h
+    src/shrink.h src/shrink.cpp
     src/setup.h src/setup.cpp
     src/gallery.h src/gallery.cpp
     src/controller.h src/controller.cpp

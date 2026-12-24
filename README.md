@@ -7,7 +7,8 @@ Save the last moments of your screen with one key. Clipline records quietly in t
 - **Clips from memory.** The last 10 s to 10 min are kept in RAM, nothing touches your disk until you save. The setup shows you the estimated RAM use before you start.
 - **One key.** `F9` (configurable, also works while you hold Shift, Ctrl or Alt) saves the clip as an MP4 in your folder, with system sound and optionally your microphone.
 - **As many clip buttons as you like.** Add more under the first one ("+"): each has its own key, clip length, resolution, frame rate and quality – e.g. 30 s in full quality on one key and 5 min in 720p on another.
-- **Clip gallery.** Open Clipline to see all clips with previews – one click plays a clip.
+- **Clip gallery.** Open Clipline to see all clips with previews – one click plays a clip. Right-click → *Shrink for Discord* converts a clip to 10, 50 or 500 MB and puts it on the clipboard.
+- **Updates.** Settings → General: check for updates, or let them install automatically.
 - **Looks like your system.** On Windows like a Windows 11 app (Qt style windows11, Segoe UI Variable, Windows 11 shapes), on Linux like a GNOME app (libadwaita colours, flat buttons, cards). Settings → Look → Style: Automatic, Windows 11, GNOME, **Classic (old design)**, Minimal or Acrylic – switches instantly.
 - **12 languages**: Deutsch, English, Español, Français, Italiano, Português, Nederlands, Polski, Türkçe, Русский, 日本語, 中文.
 - **Your way.** Clips folder anywhere, clip length slider with live RAM estimate, resolution from native down to 360p with a pixel preview, frame rate, quality, your own hotkey, accent colour, dark or light – all set on first start and changeable later.

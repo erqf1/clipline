@@ -1,6 +1,7 @@
 // Windows: Bildschirme (DXGI), Hotkey (RegisterHotKey), Autostart (Run-Key), Systemton (WASAPI-Loopback)
 #include <QAbstractNativeEventFilter>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QKeySequence>
@@ -9,6 +10,7 @@
 #include <QSettings>
 #include <QUuid>
 #include <QMap>
+#include "avtimeline.h"
 #include "i18n.h"
 #include "platform.h"
 extern "C" {
@@ -29,6 +31,9 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -427,22 +432,39 @@ struct Capture {
             in[base + f * 2 + 1] = r;
         }
     }
-    // Alles Verfügbare lesen und als Stereo 48 kHz an out anhängen
-    bool read(std::vector<float>& out) {
+    // Alles Verfügbare lesen, je Paket als Stereo 48 kHz an sink(samples, qpc) geben. qpc = Zeitpunkt des ersten
+    // Samples in 100-ns-Schritten auf der Uhr von QueryPerformanceCounter, 0 = der Treiber kennt ihn nicht.
+    template <class Sink>
+    bool readTimed(Sink sink) {
         if (!cap) return false;
         UINT32 next = 0;
+        std::vector<float> out;
         while (SUCCEEDED(cap->GetNextPacketSize(&next)) && next > 0) {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) return false;
+            UINT64 devPos = 0, qpc = 0;
+            if (FAILED(cap->GetBuffer(&data, &frames, &flags, &devPos, &qpc))) return false;
+            if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) qpc = 0;
+            // Reste vom letzten Paket (Umrechnen der Abtastrate) liegen zeitlich davor
+            const double before = in.size() / 2 - pos;
             toStereo(data, frames, flags & AUDCLNT_BUFFERFLAGS_SILENT);
             cap->ReleaseBuffer(frames);
+            out.clear();
+            resample(out);
+            if (!out.empty()) sink(out, qpc ? qpc - UINT64(std::max(0.0, before) * 1e7 / rate) : 0);
         }
+        return true;
+    }
+    // Alles Verfügbare lesen und als Stereo 48 kHz an out anhängen (Pegelanzeige, Mikrofon-Test)
+    bool read(std::vector<float>& out) {
+        return readTimed([&out](const std::vector<float>& s, UINT64) { out.insert(out.end(), s.begin(), s.end()); });
+    }
+    void resample(std::vector<float>& out) {
         if (rate == kRate) {
-            out.insert(out.end(), in.begin(), in.end());
+            out.swap(in);
             in.clear();
-            return true;
+            return;
         }
         // Lineare Umrechnung der Abtastrate (z. B. 44,1 kHz Mikrofon)
         const double step = double(rate) / kRate;
@@ -457,7 +479,6 @@ struct Capture {
         const size_t used = std::min(size_t(pos), n);
         in.erase(in.begin(), in.begin() + used * 2);
         pos -= double(used);
-        return true;
     }
 };
 
@@ -514,6 +535,9 @@ struct MicChain {
         }
     }
 
+    // So viele Frames hinkt die Ausgabe hinter der Eingabe her (angefangener Block + Vorschau-Block)
+    size_t latency() const { return pending.size() + (havePrev ? kBlock : 0); }
+
     // in: Stereo 48 kHz; hängt das Ergebnis als Stereo an out an
     void process(const std::vector<float>& in, std::vector<float>& out, const MicTuning& t) {
         for (size_t i = 0; i + 1 < in.size(); i += 2) pending.push_back(0.5f * (in[i] + in[i + 1]));
@@ -561,9 +585,6 @@ struct MicChain {
     }
 };
 
-void dropFront(std::vector<float>& buf, size_t frames) {
-    buf.erase(buf.begin(), buf.begin() + std::min(buf.size(), frames * 2));
-}
 }  // namespace
 
 struct SystemAudioPipe::Impl {
@@ -571,6 +592,15 @@ struct SystemAudioPipe::Impl {
     std::thread thread;
     std::atomic<bool> stop{false};
     HANDLE pipe = INVALID_HANDLE_VALUE;
+    LONGLONG qpc0 = 0;  // Nullpunkt der Zeitachse (QueryPerformanceCounter)
+    // Der Mischer schreibt nie selbst in die Pipe: Liest ffmpeg kurz nicht (überlasteter PC), liefe sonst der Puffer der
+    // Soundkarte über und es fehlte Ton
+    std::thread writer;
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::deque<std::vector<float>> queue;
+    size_t queued = 0;
+    std::atomic<bool> broken{false};
     bool system = false;
     QString mic;
     // Live änderbar (Einstellungen, Mute-Hotkey) - der Mischer liest sie in jeder Runde
@@ -627,17 +657,42 @@ bool SystemAudioPipe::prepare(bool systemSound, const QString& mic, const MicTun
     return true;
 }
 
-void SystemAudioPipe::start() {
+double SystemAudioPipe::start() {
     stop();
-    if (d->name.isEmpty()) return;
+    LARGE_INTEGER q0;
+    QueryPerformanceCounter(&q0);
+    const double wall0 = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+    if (d->name.isEmpty()) return wall0;
+    d->qpc0 = q0.QuadPart;
     d->stop = false;
+    d->broken = false;
+    d->queue.clear();
+    d->queued = 0;
     d->pipe = CreateNamedPipeW(reinterpret_cast<const wchar_t*>(d->name.utf16()), PIPE_ACCESS_OUTBOUND,
                                PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 20, 0, 0, nullptr);
-    if (d->pipe == INVALID_HANDLE_VALUE) return;
+    if (d->pipe == INVALID_HANDLE_VALUE) return wall0;
     Impl* s = d.get();
+    d->writer = std::thread([s] {
+        if (!ConnectNamedPipe(s->pipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
+            s->broken = true;
+            return;
+        }
+        while (!s->stop) {
+            std::vector<float> part;
+            {
+                std::unique_lock<std::mutex> l(s->qm);
+                s->qcv.wait(l, [s] { return s->stop || !s->queue.empty(); });
+                if (s->stop) break;
+                part.swap(s->queue.front());
+                s->queue.pop_front();
+                s->queued -= part.size();
+            }
+            DWORD w = 0;
+            if (!WriteFile(s->pipe, part.data(), DWORD(part.size() * sizeof(float)), &w, nullptr)) break;
+        }
+        s->broken = true;
+    });
     d->thread = std::thread([s] {
-        if (!ConnectNamedPipe(s->pipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
-        if (s->stop) return;
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         IMMDeviceEnumerator* en = nullptr;
         Capture sys, mic;
@@ -657,40 +712,60 @@ void SystemAudioPipe::start() {
         }
         MicChain chain;
 
-        // Ausgabe im Takt der Uhr, ~60 ms hinter der Echtzeit: so reicht der Puffer für beide Quellen,
-        // fehlende Daten werden zu Stille (Loopback liefert nichts, solange nichts abgespielt wird)
-        const long long delay = kRate * 60 / 1000, maxBuffered = kRate * 250 / 1000;
-        std::vector<float> sysBuf, micBuf, micNew, out;
-        LARGE_INTEGER freq, t0, now;
+        // Ausgabe im Takt der Uhr, ~60 ms hinter der Echtzeit: bis dahin haben beide Geräte geliefert. Jedes Paket landet
+        // an dem Zeitpunkt, zu dem das Gerät es aufgenommen hat; was fehlt, ist Stille (Loopback liefert nichts,
+        // solange nichts abgespielt wird).
+        const int64_t delay = kRate * 60 / 1000;
+        TimedTrack sysT, micT;
+        std::vector<float> micOut, out;
+        LARGE_INTEGER freq, now;
         QueryPerformanceFrequency(&freq);
-        QueryPerformanceCounter(&t0);
-        long long written = 0;
-        while (!s->stop) {
-            const MicTuning t = s->tuning();
-            if (haveSys) sys.read(sysBuf);
-            if (haveMic) {
-                micNew.clear();
-                mic.read(micNew);
-                chain.process(micNew, micBuf, t);
-            }
-            // Uhren der Geräte laufen minimal auseinander: zu viel Gepuffertes verwerfen
-            if (static_cast<long long>(sysBuf.size() / 2) > maxBuffered) dropFront(sysBuf, sysBuf.size() / 2 - delay);
-            if (static_cast<long long>(micBuf.size() / 2) > maxBuffered) dropFront(micBuf, micBuf.size() / 2 - delay);
-
+        auto posNow = [&] {
             QueryPerformanceCounter(&now);
-            const long long due = (now.QuadPart - t0.QuadPart) * kRate / freq.QuadPart - delay - written;
-            if (due > 0) {
-                out.assign(size_t(due) * 2, 0.f);
-                const float sysVol = std::clamp(t.systemVolume, 0, 200) / 100.f;
-                const size_t ns = std::min(out.size(), sysBuf.size()), nm = std::min(out.size(), micBuf.size());
-                for (size_t i = 0; i < ns; ++i) out[i] += sysBuf[i] * sysVol;
-                for (size_t i = 0; i < nm; ++i) out[i] += micBuf[i];
+            const LONGLONG d = now.QuadPart - s->qpc0;
+            return int64_t(d / freq.QuadPart * kRate + d % freq.QuadPart * kRate / freq.QuadPart);
+        };
+        // 100-ns-Zeitpunkt des Geräts -> Position auf der Zeitachse. Unbrauchbare Angaben (Treiber): "gerade eben"
+        auto posOf = [&](UINT64 qpc, size_t frames, const TimedTrack& t) {
+            const int64_t live = posNow() - int64_t(frames);
+            if (qpc) {
+                const double zero = double(s->qpc0) * 1e7 / double(freq.QuadPart);
+                const int64_t p = int64_t((double(qpc) - zero) * kRate / 1e7);
+                if (std::abs(p - live) < kRate * 2) return p;
+            }
+            return !t.empty() && std::abs(t.end() - live) < delay ? t.end() : live;
+        };
+        int64_t written = 0;
+        while (!s->stop && !s->broken) {
+            const MicTuning t = s->tuning();
+            if (haveSys) sys.readTimed([&](const std::vector<float>& in, UINT64 qpc) {
+                sysT.push(in.data(), in.size() / 2, posOf(qpc, in.size() / 2, sysT));
+            });
+            if (haveMic) mic.readTimed([&](const std::vector<float>& in, UINT64 qpc) {
+                const size_t lag = chain.latency();
+                const int64_t at = posOf(qpc, in.size() / 2, micT) - int64_t(lag);
+                micOut.clear();
+                chain.process(in, micOut, t);
+                micT.push(micOut.data(), micOut.size() / 2, at);
+            });
+            int64_t due = posNow() - delay - written;
+            while (due > 0 && !s->stop) {
+                const size_t n = size_t(std::min<int64_t>(due, kRate));  // nach Hängern höchstens 1 s am Stück
+                out.assign(n * 2, 0.f);
+                sysT.mix(out.data(), n, written, std::clamp(t.systemVolume, 0, 200) / 100.f);
+                micT.mix(out.data(), n, written, 1.f);
                 for (float& v : out) v = std::clamp(v, -1.f, 1.f);
-                sysBuf.erase(sysBuf.begin(), sysBuf.begin() + ns);
-                micBuf.erase(micBuf.begin(), micBuf.begin() + nm);
-                DWORD w = 0;
-                if (!WriteFile(s->pipe, out.data(), DWORD(out.size() * sizeof(float)), &w, nullptr)) break;
-                written += due;
+                {
+                    std::lock_guard<std::mutex> l(s->qm);
+                    s->queued += out.size();
+                    s->queue.push_back(std::move(out));
+                    // ffmpeg liest seit 30 s nichts: die Aufnahme hängt, der Wächter startet sie gleich neu
+                    if (s->queued > size_t(kRate) * 2 * 30) s->broken = true;
+                }
+                s->qcv.notify_one();
+                out = {};
+                written += int64_t(n);
+                due -= int64_t(n);
             }
             Sleep(5);
         }
@@ -699,11 +774,16 @@ void SystemAudioPipe::start() {
         release(en);
         CoUninitialize();
     });
+    return wall0;
 }
 
 void SystemAudioPipe::stop() {
-    if (!d->thread.joinable() && d->pipe == INVALID_HANDLE_VALUE) return;
-    d->stop = true;
+    if (!d->thread.joinable() && !d->writer.joinable() && d->pipe == INVALID_HANDLE_VALUE) return;
+    {
+        std::lock_guard<std::mutex> l(d->qm);
+        d->stop = true;
+    }
+    d->qcv.notify_all();
     // Falls der Thread noch auf ffmpeg wartet: selbst verbinden, damit ConnectNamedPipe zurückkehrt
     HANDLE h = CreateFileW(reinterpret_cast<const wchar_t*>(d->name.utf16()), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -712,6 +792,7 @@ void SystemAudioPipe::stop() {
         DisconnectNamedPipe(d->pipe);
     }
     if (d->thread.joinable()) d->thread.join();
+    if (d->writer.joinable()) d->writer.join();
     if (d->pipe != INVALID_HANDLE_VALUE) CloseHandle(d->pipe);
     d->pipe = INVALID_HANDLE_VALUE;
 }
@@ -844,4 +925,9 @@ bool processMicFile(const QString& inRaw, const QString& outRaw, const MicTuning
     chain.process(src, dst, tuning);
     out.write(reinterpret_cast<const char*>(dst.data()), qint64(dst.size() * sizeof(float)));
     return true;
+}
+
+int userIdleSeconds() {
+    LASTINPUTINFO li = {sizeof(li), 0};
+    return GetLastInputInfo(&li) ? int((GetTickCount() - li.dwTime) / 1000) : -1;
 }
